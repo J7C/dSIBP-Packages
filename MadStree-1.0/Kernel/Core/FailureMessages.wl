@@ -88,6 +88,11 @@ msFailureDefaultText[tag_String] := Switch[tag,
       "A certified analytic differential equation is not available. Resolve the reported formula or write error before starting boundary generation or numerical transport",
       "当前没有可用的已认证解析微分方程。请先解决所列公式或写出错误，再生成边界或启动数值输运"
     },
+  "InvalidRegulatorParameters",
+    {
+      "RegulatorParameters must be a list of distinct parameter symbols, for example {ep, nu}, or {} for numerical powers",
+      "RegulatorParameters 必须是不重复的参数符号列表，例如 {ep, nu}；纯数值幂次使用 {}"
+    },
   "NumericalRulesRequired" | "IncompleteNumericalPoint" | "ParameterRulesRequired" |
   "IncompleteEvaluationParameters" | "IncompleteEvaluationPoint",
     {
@@ -171,6 +176,11 @@ msFailureDefaultText[tag_String] := Switch[tag,
     {
       "The regulator dependence cannot be certified as the requested Laurent problem. Review the listed expression or path coordinates and choose a supported regulator setup",
       "当前正规化因子依赖无法认证为所请求的 Laurent 问题。请检查列出的表达式或路径坐标，并改用受支持的正规化设置"
+    },
+  "EpSeriesNonfiniteEndpoint",
+    {
+      "A sampled endpoint has no finite ordinary limit. Inspect the singular series in pointEvaluations before choosing a regularization prescription",
+      "采样终点的普通极限非有限。请查看 pointEvaluations 中的奇点级数，再决定正规化取值"
     },
   "EpSeriesPointEvaluationFailed" | "EpSeriesFitResultMissing" |
   "EpBatchExecutionConfigurationMismatch",

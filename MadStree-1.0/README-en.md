@@ -34,7 +34,7 @@ This version (release re-numbered `1.0`) differs from `v0.22` in the bundled Pyt
 
 ## Analytic leading-vector construction and first-point boundary startup (v0.22)
 
-This version (release re-numbered `1.0`) differs from `v0.21` in two areas: the analytic direct construction of the singular-boundary leading vector (Wolfram side) and the per-item measured optimizations of the regular-singular boundary startup (bundled backend, Python lane). Public entry points, master definitions, normalizations and numerical-result definitions are unchanged from `v0.21`.
+Wolfram constructs the singular-boundary leading vector analytically, and the bundled Python backend performs the regular-singular startup. Neither optimization changes master definitions or normalizations. For the returned data, see [User points at finite singularities](#user-points-at-finite-singularities).
 
 - The leading vector of `MSBoundaryData` no longer solves `(alpha I - R) C = 0` per branch. An analytic structure certificate is checked once per request (the residue diagonal equals the master Hankel exponents in global-index order, sector diagonal blocks are purely diagonal, column support stays inside the sector's own diagonal slot and its ancestor-closure rows, and contact transitions agree with sectorOrder); when it holds, each branch is constructed directly by the quotient formula `C[j] = R[j,P] C[P] / (alpha_root - alpha_j)` walking up from the subsectors, with the normalization `C[root] = 1` unchanged. Same-root multi-direction cases (an ancestor or a same-sector sibling sharing the root exponent) and certificate violations fail closed to the existing constrained solve with registered tags, and `leadingVectorRoute` records the route taken. The derivation lives in `Documentation/首项C解析构造推导.md`. On the production request all 25 branches take the analytic route, agree exactly with the previous solution, and the serialized payload is unchanged character for character.
 - The bundled backend carries five measured optimizations: the exact rational series-quotient inner loop is capped at `min(n, denominator degree)` with a zero-numerator shortcut (exact coefficients unchanged); exact objects pass through without `str` round-trips; diagonalizable spectra use the batched no-log eigenbasis recursion followed by an absolute certified-ball self-check (any degree whose largest ball radius exceeds 10^-(digits/2) of that degree's coefficient-matrix scale warns and falls back to the per-solution dense spectral inverse); physical weights are contracted to a single transported column at the match point (this changes the summation order; agreement is at ball-arithmetic rounding level, scaled by max|C_1| within +/-6.6e-97 at 80 digits, not bitwise); primary and reference chains share preparation with the reference chain first. All retained digits derive from the requested working digits. The reasons for not adopting the evaluated items (F5/F7/F8) are registered in the v0.22 section of the package-root changelog.
@@ -115,6 +115,41 @@ limits return `Infinity`, `Oscillatory` and `Indeterminate` as text. Nonfinite v
 relative difference and cannot satisfy a numerical accuracy target. The top-level
 `singularityClassifications` table records the evidence. No production branch is specialized to
 `k0`, `k2=0`, or a particular topology.
+
+At a terminal power–log singularity, `p = Last[result["pointResults"]]` retains the ordinary limit in `p["value"]`.
+Read `part = p["constantTerm"]` for the original-basis coefficient of `z^0 log(z)^0` in `z = s - s_target`.
+`part["values"]` follows master order. `part["targetRelativeErrorMet"]` requires successful startup and transport to the match point,
+plus primary/reference coefficient differences below the tolerance after division by `Max[1, Abs[reference]]` in every component.
+The raw `singular_target` point record includes `constantTerm` with numerical balls. Both `result["values"]` and the backend `finalValues` give the ordinary limit at the requested endpoint, not the match point or the constant term.
+This coefficient is not a continuation state. Zero-power logs make it scale and branch dependent; identifying it with a zero-energy
+integral by analytic continuation requires a separate argument.
+
+`MSBoundaryData`, `MSEvaluatePath` and `MSReconstructEpSeries` default to `RegulatorParameters -> {}`. This gives numerical `analyticRoot` and `analyticPower`, sets each matched column's `status` to `"numeric"`, and skips the symbolic spectrum. Supply a list of distinct symbols to retain only those parameters in the powers. Transport, ordinary limits and constant terms still use all numerical samples.
+
+For a single vertex `ctx` with external energy `k` and time power `a`, the root at zero energy is `-1-a`:
+
+```wl
+result = MSEvaluatePath[ctx, {{k}, {0}},
+  ParameterRules -> {a -> -1-ep+nu-1/7, ep -> 1/3, nu -> 1/7},
+  RegulatorParameters -> {ep, nu}];
+```
+
+The choices `{}`, `{ep}`, `{nu}`, `{ep, nu}` give `1/3`, `ep`, `10/21-nu`, `ep-nu+1/7`, respectively, with `sampledRoot` equal to `1/3` throughout. Supply the relations explicitly: `a -> -4/3` alone cannot recover any dependence on `ep` or `nu`. Symbols that cancel drop out.
+
+For a locally matched singular user point, including an intermediate jump, inspect the indicial root on each actual basis column:
+
+```wl
+p = Last[result["pointResults"]];
+s = First[p["indicial", "series"]];
+{s["column"], s["status"], s["analyticRoot"], s["sampledRoot"], s["matchingConstant"]}
+Lookup[s["terms"], {"shift", "analyticPower", "logPower", "coefficients"}]
+```
+
+`column` is not a master index. Each `analyticPower` is `analyticRoot + shift`. The `coefficients` vector follows master order and already includes the matching constant. Each column retains its leading order and terms relevant to the limit, not the full positive-power tail. For ordinary limits, sum contributions with the same power and log degree first. `p["indicial", "limitTerms"]` gives the merged numerical terms after the two-order cancellation check; `series` keeps the original contributions.
+
+After checking multiplicities, `exact` denotes equality and `interval` a unique candidate inside the numerical root enclosure. Distinct symbolic roots coinciding at the sample give `ambiguous`; unmatched spectra or multiplicities give `unresolved`. In either case `analyticRoot` is `Missing`; inspect `rootCandidates`. At infinity, each entry of `result["boundary", "leadingBranches"]` also carries `analyticRoot`.
+
+`MSReconstructEpSeries` supplies ε samples automatically; omit the `ep` value from `ParameterRules`. Inspect each `evaluation` in `pointEvaluations` as above. Its `regulatorRoot` equals `analyticRoot` and retains dependence on `ep` only when selected. A nonfinite ordinary endpoint stops the fit with `Failure["EpSeriesNonfiniteEndpoint", …]`; access that batch via `failure[[2, "pointEvaluations"]]`. Dependence on ε or ν alone never discards a term.
 
 ## Loading
 
@@ -233,8 +268,9 @@ valid. Internal momenta, masses, and time powers are unchanged.
 
 `TransportOrder -> 80` is the production order: returned nodes, dense user points, segment
 endpoints, and regulator-fit samples come from the lower-order primary chain.
-`ReferenceTransportOrder -> 104` runs only the higher-order reference chain used by
-`TargetRelativeError`. Across complex-affine segments, both chains propagate their own endpoint;
+`ReferenceTransportOrder -> 104` sets the higher order for the reference chain. It checks
+`TargetRelativeError` and, at singularities, tests cancellations and verifies classifications
+and endpoint constant terms. Across complex-affine segments, both chains propagate their own endpoint;
 the reference value neither replaces user output nor becomes the next primary initial state.
 
 For a Laurent limit in a shared regulator, use

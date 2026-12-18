@@ -961,6 +961,7 @@ def _point_values(result: dict[str, Any], assignments: list[dict[str, Any]], dig
                     _value_record(value, digits)
                     for value in singular_item["values"]
                 ],
+                "indicial": _indicial_record(singular_item["matched_series"], singular_item["limit_terms"], digits),
             })
             continue
         item = dense.get(local_index) if node_index is None else None
@@ -989,6 +990,59 @@ def _singular_result_difference(primary: Any, reference: Any) -> tuple[Any, str 
     if primary.component_classifications != reference.component_classifications:
         return None, "primary/reference singular-target classifications do not agree"
     return singular_value_difference(primary.values, reference.values), None
+
+
+def _indicial_record(columns, terms, digits: int) -> dict[str, Any]:
+    """逐列保留匹配前的根标识；原基贡献未经判零，合并表沿用普通极限口径。"""
+    from flint import acb
+
+    def exact(z):
+        return {"real": str(z.real), "imag": str(z.imag)}
+
+    def vector(values):
+        return [_value_record(z if z.is_finite() else "Indeterminate", digits) for z in values]
+
+    series = []
+    for index, column in enumerate(columns, 1):
+        root = column.root
+        if isinstance(root, acb):
+            # 折跃根的中点不能当成精确根；用向外取整的实、虚区间对应符号谱。
+            root_record = {"root": _acb_record(root, digits), "bounds": [
+                [str(x.lower().fmpq()), str(x.upper().fmpq())] for x in (root.real, root.imag)
+            ]}
+        else:
+            root_record = {"root": exact(root)}
+        series.append({
+            "column": index, **root_record, "matchingConstant": _acb_record(column.constant, digits),
+            "terms": [{"shift": shift, "logPower": k, "coefficients": vector(values)}
+                      for (shift, k), values in column.coefficients.items()],
+        })
+    return {"series": series, "limitTerms": [
+        {"power": exact(power), "logPower": k, "coefficients": vector(values)}
+        for (power, k), values in terms.items()
+    ]}
+
+
+def _constant_term_record(primary, reference, transport_met: bool, digits: int) -> dict[str, Any]:
+    """原基零幂无 log 系数单独验收；不将局部有限部当作路径极限。"""
+    from flint import acb
+    from flintnde import gaussian_rational
+    from flintnde.singular_targets import singular_value_difference
+
+    def coefficients(result):
+        column = result.terms.get((gaussian_rational(0), 0))
+        if column is None:
+            return (acb(0),) * len(result.values)
+        return tuple(column[i, 0] for i in range(column.nrows()))
+
+    values = coefficients(primary)
+    difference = singular_value_difference(values, coefficients(reference))
+    return {
+        "values": [_value_record(v if v.is_finite() else "Indeterminate", digits) for v in values],
+        "primaryReferenceRelativeDifference": None if difference is None else difference.str(digits),
+        "transportTargetRelativeErrorMet": bool(transport_met),
+        "targetRelativeErrorMet": bool(transport_met and difference is not None and difference < primary.tolerance),
+    }
 
 
 def _letters_to_rational_system(
@@ -1227,6 +1281,7 @@ def _run(data: dict[str, Any]) -> dict[str, Any]:
             )
             if terminal_result is not None:
                 singular_met = singular_met and terminal_transport_met is not False
+            constant_term = _constant_term_record(primary_singular, reference_singular, all_met, digits)
             all_met = all_met and singular_met
             met = singular_met if met is None else bool(met) and singular_met
             point_records.append({
@@ -1235,6 +1290,8 @@ def _run(data: dict[str, Any]) -> dict[str, Any]:
                 "source": "singular_target",
                 "evaluationAlgorithm": None,
                 "values": [_value_record(value, digits) for value in primary_singular.values],
+                "constantTerm": constant_term,
+                "indicial": _indicial_record(primary_singular.series, primary_singular.terms, digits),
             })
             singularity_classifications.append({
                 "segmentIndex": segment_index,
@@ -1315,10 +1372,8 @@ def _run(data: dict[str, Any]) -> dict[str, Any]:
         "boundary": boundary_report, "planningSeconds": planning_seconds,
         "primarySeconds": primary_seconds, "referenceSeconds": reference_seconds,
         "targetRelativeErrorMet": all_met,
-        "finalValues": [
-            _acb_record(primary_vector[row, 0], digits)
-            for row in range(data["dimension"])
-        ],
+        # 奇点终点的 primary_vector 仍停在普通匹配点，不是用户请求的极限。
+        "finalValues": segments_out[-1]["endpointValues"],
     }
 
 

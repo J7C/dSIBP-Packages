@@ -33,7 +33,7 @@ NuConvention: "Positive"
 
 ## 首项 C 解析构造与首点边界启动优化（v0.22）
 
-本版本（发布版重记 `1.0`）相对 `v0.21` 的变化集中两项：奇异边界首项向量的解析直接构造（Wolfram 侧），与正则奇点边界启动的逐项实测优化（内嵌后端 Python 车道）。公开入口、master 定义、normalization 与数值结果定义与 `v0.21` 一致。
+Wolfram 侧直接构造奇异边界首项向量，内嵌 Python 后端负责正则奇点边界启动。两项优化均不改变 master 定义或 normalization。奇点结果的读取方式见[奇点用户点输出](#奇点用户点输出)。
 
 - `MSBoundaryData` 的首项向量不再逐分支解 `(αI−R)C=0`：整请求判一次解析结构证书（残数对角元与各 master 的 Hankel 指数按 globalIndex 恒等、sector 对角块纯对角、列支撑限于本 sector 对角位与祖先闭包、contact transitions 与 sectorOrder 同向），成立时按商公式 `C[j]=R[j,P]C[P]/(α_root−α_j)` 自 subsector 向上直接构造，归一化 `C[root]=1` 不变；同根多方向（祖先或同 sector 兄弟与根同指数）等退化情形按登记标签 fail-closed 回退既有受限求解，`leadingVectorRoute` 记录实际路线。推导见 `Documentation/首项C解析构造推导.md`。同请求 25/25 分支走解析路线，与既有解精确一致，序列化载荷逐字符不变。
 - 内嵌后端整入五项实测有效优化：精确有理级数商内层循环上限 `min(n,分母次数)`＋零分子短路（exact 系数不变）；exact 对象直传免 `str` 往返；可对角谱的本征基无 log 批量递推（后接绝对口径认证球宽自检，任一阶最大球半径超过 10^-(位数/2)×该阶矩阵尺度即告警并回退逐解稠密谱逆路线）；物理权重在匹配点收缩为单列输运（改求和顺序，一致性为球舍入级，80 位下按 max|C_1| 归一 ±6.6e-97，不主张逐位）；主/参照链共享 preparation 且参照链先行。所有保留位数随请求工作精度派生。评估后不采纳项（F5/F7/F8）的理由登记于包根 `更新日志.md` v0.22 节。
@@ -113,6 +113,39 @@ NuConvention: "Positive"
 `singularityClassifications` 表中列出坐标、用户点序号、局部基阶数、分量分类和判定样本；
 该表与 `pointResults` 中的处理方式一一对应。分类与继续输运使用同一通用 FlintNDE 路线，
 不包含针对 `k0`、`k2=0` 或某个 topology 的生产分支。
+
+若末端是用幂对数展开求值的奇点，`p = Last[result["pointResults"]]` 中的 `p["value"]` 仍是普通路径极限；
+`part = p["constantTerm"]` 单列原基中局部变量 `z = s - s目标` 的零幂无 log 项。`part["values"]` 按 master 顺序排列，
+`part["targetRelativeErrorMet"]` 要求启动和到匹配点的输运通过，且两阶常数项逐分量差除以 `Max[1, Abs[参考值]]` 后均小于目标误差。
+原始 `singular_target` 的 `pointValues` 记录也保留 `constantTerm` 和数值球。顶层 `result["values"]` 和后端 `finalValues` 对应用户终点的普通极限，不是匹配点值或常数项。
+该系数不是继续输运的初值。若有零幂 log 项，常数依赖局部尺度与分支；只有另行证明时才能把它解释为零能量积分的解析延拓。
+
+`MSBoundaryData`、`MSEvaluatePath` 和 `MSReconstructEpSeries` 默认使用 `RegulatorParameters -> {}`。此时 `analyticRoot` 和 `analyticPower` 是数值，匹配列的 `status` 为 `"numeric"`，不额外求符号谱。指定一组不重复的参数符号后，只在幂次中保留这些符号；数值输运、普通极限和常数项仍使用全部撒点值。
+
+例如，单顶点 `ctx` 的外能量为 `k`、时间幂为 `a`，零能量处的指标根为 `-1-a`：
+
+```wl
+result = MSEvaluatePath[ctx, {{k}, {0}},
+  ParameterRules -> {a -> -1-ep+nu-1/7, ep -> 1/3, nu -> 1/7},
+  RegulatorParameters -> {ep, nu}];
+```
+
+`{}`、`{ep}`、`{nu}`、`{ep, nu}` 分别得到 `1/3`、`ep`、`10/21-nu`、`ep-nu+1/7`，`sampledRoot` 始终为 `1/3`。参数关系须在输入中保留：若只给 `a -> -4/3`，无法从单个数值反推 `ep` 或 `nu`。代入后相消的符号不会保留。
+
+对已做局部匹配的用户奇点（含中途折跃），按实际基本解列读取指标根：
+
+```wl
+p = Last[result["pointResults"]];
+s = First[p["indicial", "series"]];
+{s["column"], s["status"], s["analyticRoot"], s["sampledRoot"], s["matchingConstant"]}
+Lookup[s["terms"], {"shift", "analyticPower", "logPower", "coefficients"}]
+```
+
+`column` 不是主积分编号。每项的 `analyticPower` 是 `analyticRoot + shift`，`coefficients` 按主积分排列，已乘匹配常数。逐列保留首阶和影响极限的项，不输出整个正幂尾部。判断普通极限须先合并相同幂次和 log 次数的贡献；`p["indicial", "limitTerms"]` 给出合并并按两阶规则判零后的数值项，`series` 保留判零前的贡献。
+
+根值和重数核对后，`exact` 表示精确匹配，`interval` 表示数值根区间内只有一个候选。不同解析根撒点后重合时为 `ambiguous`，无法核对谱或重数时为 `unresolved`；后两种情况的 `analyticRoot` 为 `Missing`，可查 `rootCandidates`。无穷远启动端见 `result["boundary", "leadingBranches"]` 各支的 `analyticRoot`。
+
+`MSReconstructEpSeries` 自动提供 ε 采样值，`ParameterRules` 中不要再给 `ep -> 数值`。在 `pointEvaluations` 的每个 `evaluation` 中可按上例查看各列；`regulatorRoot` 与 `analyticRoot` 相同，仅当 `ep` 在集合中时才保留其依赖。若普通终点非有限，拟合返回 `Failure["EpSeriesNonfiniteEndpoint", …]`，该批结果可从 `failure[[2, "pointEvaluations"]]` 读取。程序不因幂次含 ε 或 ν 而自动舍弃该项。
 
 ## 加载
 
@@ -226,8 +259,8 @@ result = MSEvaluatePath[
 全部外能量列进表头，并在各行重复固定值。内动量、质量和时间幂次参数的处理不变。
 
 `TransportOrder -> 80` 是生产阶数，返回的节点值、dense 用户点、段末值及后续正规化拟合均取
-低阶 primary chain。`ReferenceTransportOrder -> 104` 只运行高阶 reference chain，并用两链
-差值检查 `TargetRelativeError`。跨多个复仿射段时两条链分别续传自己的末点，高阶值不会替换
+低阶主链。`ReferenceTransportOrder -> 104` 设置高阶参考链，用两链差值检查 `TargetRelativeError`，
+在奇点还用于判别相消、核对分类和终点常数项。跨多个复仿射段时两条链分别续传自己的末点，高阶值不会替换
 用户结果，也不会在下一段成为主链初值。
 
 共同解析 regulator `ep` 的 Laurent 极限使用：

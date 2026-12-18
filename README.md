@@ -43,7 +43,7 @@ dSIBP-Packages/
 | Package | Development version | Release version | Release directory |
 | --- | --- | --- | --- |
 | dSIBP | `030.0` | `1.0` | `dSIBP-1.0/` |
-| MadStree | `v0.22` | `1.0` | `MadStree-1.0/` |
+| MadStree | `v0.24` | `1.0` | `MadStree-1.0/` |
 | FlintNDE | `0.9` | `1.0` | `FlintNDE-1.0/` |
 
 Each package is self-contained and is loaded from its own directory; nothing is read through a
@@ -110,14 +110,16 @@ no extra option is needed when loading a package.
 
 ## Documentation
 
-User manuals and formula references are compiled PDFs next to their editable `.tex` sources:
+All three packages include PDF manuals. The MadStree handbook sources stay in the development repository.
 
 - `dSIBP-1.0/Documentation/dSIBP_manual-cn.pdf` — the Chinese dSIBP manual: conventions, the public
   interface and a worked walk-through of every example.
 - `dSIBP-1.0/Documentation/dSIBP_manual-en.pdf` — the English “dSIBP Handbook” covering the same
   material.
-- `MadStree-1.0/Documentation/handbook.pdf` — the MadStree handbook in English;
-  `用户手册.pdf` is the same handbook in Chinese.
+- MadStree: [English handbook](MadStree-1.0/Documentation/handbook.pdf) and
+  [Chinese handbook](MadStree-1.0/Documentation/用户手册.pdf). See [singular user points](MadStree-1.0/README-en.md#user-points-at-finite-singularities)
+  for `RegulatorParameters` (numerical powers by default), matched series columns, and the
+  distinction between an ordinary endpoint limit and its local constant term.
 - `FlintNDE-1.0/Documentation/FlintNDE_manual-en.pdf` — the FlintNDE paper: the numerical method,
   the public interface and its documented limits; `FlintNDE_manual-cn.pdf` is the Chinese edition.
 
@@ -132,7 +134,7 @@ wolframscript -file dSIBP-1.0/Examples/01_mixed_bubble_workflow.wl
 python FlintNDE-1.0/examples/qnm_2x2.py
 ```
 
-See `MadStree-1.0/Examples/README.md`, `dSIBP-1.0/Examples/README.md` and `FlintNDE-1.0/examples/README.md`
+See [MadStree examples](MadStree-1.0/README-en.md#examples), `dSIBP-1.0/Examples/README.md` and `FlintNDE-1.0/examples/README.md`
 for what each case covers. Two of the dSIBP cases (`04`, `06`) drive an external Kira reduction
 and expect the environment variable `DSIBP_KIRA_WORKSPACE` to point at a writable workspace
 outside this repository; they refuse to run without it, which is the intended guard, not a

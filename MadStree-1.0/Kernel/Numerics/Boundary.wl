@@ -12,6 +12,7 @@
 (* Input, point selection and common options *)
 
 Options[MSBoundaryData] = {
+  RegulatorParameters -> {},
   BoundaryScale -> 8,
   BoundarySeriesOrder -> 24,
   RankOrder -> Automatic,
@@ -21,6 +22,30 @@ Options[MSBoundaryData] = {
 msRuleList[rules_List] := rules;
 msRuleList[association_Association] := Normal[association];
 msRuleList[_] := $Failed;
+
+
+(* 逐层只替换右侧；循环依赖留给数值覆盖检查，避免反复展开。 *)
+msResolveParameterValues[rules_List] := Module[{names, ready},
+  If[AllTrue[rules, NumericQ[Last[#]] &], Return[rules]];
+  names = Alternatives @@ (First /@ rules);
+  FixedPoint[Function[current,
+    ready = Select[current, FreeQ[Last[#], names] &];
+    (First[#] -> (Last[#] /. ready) &) /@ current
+  ], rules]
+];
+
+
+(* 数值输运使用全部撒点；另一路保留指定符号，空集合不构造符号谱。 *)
+msRegulatorData[rules_List, regulators_, sample_List : {}] := Module[{numeric, fixed},
+  If[!MatchQ[regulators, {___Symbol}] || !DuplicateFreeQ[regulators] || AnyTrue[regulators, NumericQ],
+    Return[msFailure["InvalidRegulatorParameters", <|"value" -> regulators|>]]
+  ];
+  numeric = msResolveParameterValues[Join[rules, sample]];
+  fixed = Select[Join[rules, sample], !MemberQ[regulators, First[#]] &];
+  <|"numeric" -> Take[numeric, Length[rules]], "sample" -> numeric,
+    "powers" -> If[regulators === {}, None, msResolveParameterValues[fixed]],
+    "epBatch" -> (sample =!= {})|>
+];
 
 msBoundaryRequiredSymbols[context_?MSContextQ] := Complement[
   DeleteDuplicates@Cases[
@@ -923,7 +948,7 @@ msGenericSectorLeadingRecord[
   curveData_Association,
   workingPrecision_Integer
 ] := Module[
-  {rank, parameter, vertexCount, componentRecords, hSlots, timePower, alpha,
+  {rank, parameter, vertexCount, componentRecords, hSlots, timePower, alpha, analyticPower,
    componentRank, weight, energyExpression, energyConstant, endpointFactor, slotBit,
      sharedFactor, coefficient, exponent, componentFailure},
   rank = curveData["rank"];
@@ -932,14 +957,13 @@ msGenericSectorLeadingRecord[
   componentRecords = Table[
     hSlots = msHankelSlotsAtComponent[sector, componentPosition];
     timePower = sector["baseTimePowers"][[componentPosition]] /. targetRules;
-    alpha = Simplify[
-      timePower + 1 - Total[
-        Function[slot,
-          slotBit = stateBits[[slot["slotPosition"]]];
-          slotBit (1 - 2 (slot["formulaNu"] /. targetRules))
-        ] /@ hSlots
-      ]
+    analyticPower = sector["baseTimePowers"][[componentPosition]] + 1 - Total[
+      Function[slot,
+        slotBit = stateBits[[slot["slotPosition"]]];
+        slotBit (1 - 2 slot["formulaNu"])
+      ] /@ hSlots
     ];
+    alpha = Simplify[analyticPower /. targetRules];
     componentFailure = If[msBoundaryGammaPoleQ[alpha],
       msFailure[
         "BoundaryGammaPole",
@@ -973,6 +997,7 @@ msGenericSectorLeadingRecord[
           "componentPosition" -> componentPosition,
           "timePower" -> timePower,
           "frobeniusPower" -> alpha,
+          "analyticPower" -> analyticPower,
           "gammaArgument" -> alpha,
           "rankWeight" -> weight,
           "energyLeadingConstant" -> energyConstant,
@@ -1013,6 +1038,7 @@ msGenericSectorLeadingRecord[
     "binaryState" -> stateBits,
     "rootGlobalIndex" -> globalIndex,
     "componentData" -> componentRecords,
+    "analyticRoot" -> Expand[Total[Lookup[componentRecords, "rankWeight"] Lookup[componentRecords, "analyticPower"]]],
     "frobeniusExponent" -> exponent,
     "logPower" -> 0,
     "coefficient" -> coefficient,
@@ -1178,20 +1204,33 @@ msGenericSectorFrobeniusData[
 (* ::Chapter:: *)
 (* Public production boundary *)
 
-MSBoundaryData[
-  context_?MSContextQ,
-  targetRulesInput_,
-  OptionsPattern[]
-] := Module[
+MSBoundaryData[context_?MSContextQ, targetRulesInput_, opts : OptionsPattern[]] := Module[{rules, data},
+  rules = msRuleList[targetRulesInput];
+  If[rules === $Failed || !AllTrue[rules, MatchQ[#, Rule[_Symbol, _]] &],
+    Return[msFailure["NumericalRulesRequired", <||>]]];
+  data = msRegulatorData[rules, OptionValue[RegulatorParameters]];
+  If[FailureQ[data], Return[data]];
+  msBuildBoundary[context, data["numeric"], data["powers"], opts]
+];
+
+
+(* 只投影输出幂次，不改动已用于边界认证和求解的数值指数。 *)
+msBoundaryBranchPowers[branch_Association, powers_] := Module[{components, root},
+  components = Map[Function[c, Append[c, "analyticPower" -> If[powers === None,
+    c["frobeniusPower"], Factor[c["analyticPower"] /. powers]]]], branch["componentData"]];
+  root = If[powers === None, branch["frobeniusExponent"], Factor[branch["analyticRoot"] /. powers]];
+  Join[branch, <|"componentData" -> components, "analyticRoot" -> root|>]
+];
+
+
+msBuildBoundary[context_?MSContextQ, rules_List, powers_, OptionsPattern[MSBoundaryData]] := Module[
   {de, targetRules, scale, order, workingPrecision, rankOrder, vertexIds, requiredSymbols,
    unresolved, chartCertificate, seriesData, anchorLetters},
   de = MSDLogDE[context];
   If[Lookup[de, "dlogStatus", None] =!= "certifiedByFormulaChecks",
     Return[msFailure["CertifiedDLogRequired", <|"status" -> Lookup[de, "dlogStatus", Missing["Absent"]]|>]]
   ];
-  targetRules = msRuleList[targetRulesInput];
-  If[targetRules === $Failed, Return[msFailure["NumericalRulesRequired", <||>]]];
-  targetRules = Join[targetRules, msAuxiliaryExternalLegEnergyRules[context]];
+  targetRules = Join[rules, msAuxiliaryExternalLegEnergyRules[context]];
   requiredSymbols = msBoundaryRequiredSymbols[context];
   unresolved = Select[requiredSymbols, ! NumericQ[N[# /. targetRules]] &];
   If[unresolved =!= {}, Return[msFailure["IncompleteNumericalPoint", <|"symbols" -> unresolved|>]]];
@@ -1242,7 +1281,7 @@ MSBoundaryData[
     "seriesOrder" -> seriesData["seriesOrder"],
     "convergenceRatio" -> seriesData["convergenceRatio"],
     "lateTimeExponents" -> Lookup[seriesData, "lateTimeExponents", Lookup[seriesData["leadingBranches"], "frobeniusExponent", {}]],
-    "leadingBranches" -> seriesData["leadingBranches"],
+    "leadingBranches" -> (msBoundaryBranchPowers[#, powers] & /@ seriesData["leadingBranches"]),
     "blowupVariables" -> Lookup[seriesData, "blowupVariables", Missing["SingleVariable"]],
     "thetaFixing" -> Lookup[seriesData, "thetaFixing", {}],
     "sectorLeadingSystemQ" -> Lookup[seriesData, "sectorLeadingSystemQ", False],

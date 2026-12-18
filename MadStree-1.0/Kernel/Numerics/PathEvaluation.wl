@@ -12,12 +12,12 @@
 (*用户点与公开选项*)
 
 (* 固定参数只接受互不重复的符号 Rule；RuleDelayed 会破坏一次性替换的可审计性。 *)
-msEvaluationParameterRules[input_] := Module[{rules, symbols},
+msEvaluationParameterRules[input_, sampledSymbols_List : {}] := Module[{rules, symbols},
   rules = msRuleList[input];
   If[rules === $Failed || ! AllTrue[rules, MatchQ[#, Rule[_Symbol, _]] &],
     Return[msFailure["ParameterRulesRequired", <|"value" -> HoldForm[input]|>]]
   ];
-  symbols = First /@ rules;
+  symbols = Join[First /@ rules, sampledSymbols];
   If[! DuplicateFreeQ[symbols],
     Return[msFailure["DuplicateParameterRuleSymbol", <|"symbols" -> symbols|>]]
   ];
@@ -456,7 +456,83 @@ msEvaluationBoundaryInput[boundary_Association, de_Association, digits_Integer] 
 (* ::Chapter:: *)
 (*结果映回*)
 
-msEvaluationPointResults[points_List, imported_Association] := Module[
+(* ::Section:: *)
+(*按实际匹配列关联解析指标根*)
+
+(* 用数值坐标定位消失的 letter，仅在留数中保留指定正规化符号。 *)
+msIndicialRoots[de_Association, coordinate_List, rules_List, powers_List] := Module[
+  {letters, residue, blocks, roots},
+  letters = Select[de["letters"], msEvaluationExactZeroQ[# /. rules /. coordinate] &];
+  If[letters === {}, Return[{}]];
+  residue = Total[Lookup[de["letterMatrices"], letters]] /. powers;
+  blocks = ConnectedComponents[AdjacencyGraph[Map[If[# === 0, 0, 1] &, residue, {2}], DirectedEdges -> True]];
+  roots = Flatten[Function[rows,
+    If[Length[rows] == 1, residue[[First[rows], First[rows]]],
+      Eigenvalues[residue[[rows, rows]]]]
+  ] /@ blocks];
+  If[Length[roots] =!= de["masterCount"] || !FreeQ[roots, _Eigenvalues], Return[{}]];
+  Factor /@ roots
+];
+
+
+(* 精确根按值而非排序对应；数值折跃要求唯一落入根球，并核对整个谱的重数。 *)
+msIndicialColumnMap[roots : (_List | None), rules_List, columns_List] := Module[
+  {sampled, groups, select, hits, matched, valid, numeric = roots === None},
+  select[column_] := Module[{bounds, root},
+    If[!KeyExistsQ[column, "bounds"],
+      root = First@msParseFlintVector[{column["root"]}];
+      Return[If[KeyExistsQ[groups, root], {root}, {}]]
+    ];
+    bounds = Map[msParseDecimalString, column["bounds"], {2}];
+    Select[Keys[groups], TrueQ[bounds[[1, 1]] <= Re[#] <= bounds[[1, 2]] &&
+      bounds[[2, 1]] <= Im[#] <= bounds[[2, 2]]] &]
+  ];
+  If[numeric,
+    hits = ConstantArray[{}, Length[columns]],
+    sampled = RootReduce /@ (roots /. rules);
+    groups = GroupBy[Range[Length[roots]], sampled[[#]] &];
+    hits = select /@ columns;
+    matched = Flatten[hits];
+    valid = AllTrue[hits, Length[#] == 1 &] && Sort[matched] === Sort[sampled]
+  ];
+  MapThread[Function[{column, hit}, Module[{candidates, status, root, terms, value},
+    value = First@msParseFlintVector[{column["root"]}];
+    candidates = If[numeric, {}, DeleteDuplicates[roots[[Flatten[Lookup[groups, hit]]]]]];
+    status = Which[numeric, "numeric", !valid, "unresolved", Length[candidates] > 1, "ambiguous",
+      KeyExistsQ[column, "bounds"], "interval", True, "exact"];
+    root = Which[numeric, value, valid && Length[candidates] == 1, First[candidates], True, Missing[status]];
+    terms = Function[term, <|"shift" -> term["shift"], "logPower" -> term["logPower"],
+      "analyticPower" -> If[MissingQ[root], root, root + term["shift"]],
+      "coefficients" -> msParseFlintVector[term["coefficients"]]|>] /@ column["terms"];
+    <|"column" -> column["column"], "status" -> status,
+      "analyticRoot" -> root, "rootCandidates" -> candidates,
+      "sampledRoot" -> value,
+      "matchingConstant" -> First@msParseFlintVector[{column["matchingConstant"]}],
+      "terms" -> terms|>
+  ]], {columns, hits}]
+];
+
+
+msPointIndicialData[raw_Association, de_Association, point_Association, rules_List, data_Association] := Module[
+  {roots, series, merged},
+  roots = If[data["powers"] === None, None,
+    msIndicialRoots[de, point["coordinate"], rules, data["powers"]]];
+  series = msIndicialColumnMap[roots, data["sample"], raw["series"]];
+  If[roots === None, roots = Lookup[series, "sampledRoot"]];
+  If[data["epBatch"],
+    series = Append[#, "regulatorRoot" -> #["analyticRoot"]] & /@ series
+  ];
+  merged = Function[term, <|"power" -> First@msParseFlintVector[{term["power"]}],
+    "logPower" -> term["logPower"], "coefficients" -> msParseFlintVector[term["coefficients"]]|>] /@
+    raw["limitTerms"];
+  <|"roots" -> roots, "series" -> series, "limitTerms" -> merged|>
+];
+
+
+(* ::Section:: *)
+(*路径极限与末端局部常数项独立返回*)
+
+msEvaluationPointResults[points_List, imported_Association, de_Association, rules_List, regulatorData_Association] := Module[
   {pointValues, lookup},
   pointValues = Flatten[
     Function[segment,
@@ -476,14 +552,17 @@ msEvaluationPointResults[points_List, imported_Association] := Module[
   Map[
     Function[point,
       With[{record = Lookup[lookup, point["userIndex"], Missing["BackendValueAbsent"]]},
-        <|
+        Join[<|
           "coordinate" -> point["coordinate"],
           "userIndex" -> point["userIndex"],
           "status" -> If[point["tag"] === "saved", "saved", "transient"],
           "value" -> If[AssociationQ[record],
             msParseFlintVector[record["values"]], record],
           "flintNDE" -> If[AssociationQ[record], record["flintNDE"], <||>]
-        |>
+        |>, If[AssociationQ[record] && KeyExistsQ[record, "constantTerm"],
+          <|"constantTerm" -> MapAt[msParseFlintVector, record["constantTerm"], Key["values"]]|>, <||>],
+          If[AssociationQ[record] && KeyExistsQ[record, "indicial"],
+            <|"indicial" -> msPointIndicialData[record["indicial"], de, point, rules, regulatorData]|>, <||>]]
       ]
     ],
     points
@@ -534,7 +613,7 @@ MSEvaluatePath[
   opts : OptionsPattern[]
 ] := Module[
   {unknownOptions, planningQ, messageLanguage, singularityMode, digits, de,
-   parameterRules, normalizedInput, coordinateSymbols, points, formulaArtifacts, fixedDe,
+   parameterRules, regulatorData, normalizedInput, coordinateSymbols, points, formulaArtifacts, fixedDe,
    boundaryTargetRules, failure, boundary, chain, groups, segments,
    segmentInputs, configuration, runtimeDirectory, pythonExecutable, boundaryInput,
    inputData, imported, pointResults, notice},
@@ -564,6 +643,9 @@ MSEvaluatePath[
   ];
   parameterRules = msEvaluationParameterRules[OptionValue[ParameterRules]];
   If[Head[parameterRules] === Failure, Return[parameterRules]];
+  regulatorData = msRegulatorData[parameterRules, OptionValue[RegulatorParameters]];
+  If[FailureQ[regulatorData], Return[regulatorData]];
+  parameterRules = regulatorData["numeric"];
   normalizedInput = msEvaluationPointSequenceNormalize[
     context, de, pointSequence, parameterRules, {}, messageLanguage
   ];
@@ -578,8 +660,8 @@ MSEvaluatePath[
   (* 固定参数只在这里代入一次；后续分组和每段拉回只处理坐标表列。 *)
   fixedDe = msEvaluationParameterizedDE[de, parameterRules, coordinateSymbols];
   boundaryTargetRules = Join[First[points]["coordinate"], parameterRules];
-  boundary = MSBoundaryData[
-    context, boundaryTargetRules,
+  boundary = msBuildBoundary[
+    context, boundaryTargetRules, regulatorData["powers"],
     Sequence @@ FilterRules[{opts}, Options[MSBoundaryData]]
   ];
   If[Head[boundary] === Failure, Return[boundary]];
@@ -652,7 +734,7 @@ MSEvaluatePath[
   ];
   notice = imported["message"];
   Print[notice];
-  pointResults = msEvaluationPointResults[points, imported];
+  pointResults = msEvaluationPointResults[points, imported, de, parameterRules, regulatorData];
   <|
     "status" -> "computed",
     "executionAction" -> imported["executionAction"],
@@ -696,9 +778,10 @@ Options[msEvaluateEpBatch] = DeleteDuplicatesBy[
 msPrepareEpEvaluationTask[
   context_?MSContextQ,
   pointSequence_List,
-  optionValues_Association
+  optionValues_Association,
+  sample_List : {}
 ] := Module[
-  {planningQ, messageLanguage, singularityMode, digits, de, parameterRules,
+  {planningQ, messageLanguage, singularityMode, digits, de, parameterRules, regulatorData,
    normalizedInput, coordinateSymbols, points, fixedDe, boundaryTargetRules, failure,
    boundary, chain, groups, segments, configuration,
    runtimeDirectory, pythonExecutable, boundaryInput, segmentInputs, inputData},
@@ -719,8 +802,11 @@ msPrepareEpEvaluationTask[
   If[Lookup[de, "dlogStatus", None] =!= "certifiedByFormulaChecks",
     Return[msFailure["CertifiedDLogRequired", <||>]]
   ];
-  parameterRules = msEvaluationParameterRules[optionValues[ParameterRules]];
+  parameterRules = msEvaluationParameterRules[optionValues[ParameterRules], First /@ sample];
   If[Head[parameterRules] === Failure, Return[parameterRules]];
+  regulatorData = msRegulatorData[parameterRules, optionValues[RegulatorParameters], sample];
+  If[FailureQ[regulatorData], Return[regulatorData]];
+  parameterRules = regulatorData["numeric"];
   normalizedInput = msEvaluationPointSequenceNormalize[
     context, de, pointSequence, parameterRules, {}, messageLanguage
   ];
@@ -732,8 +818,8 @@ msPrepareEpEvaluationTask[
   points = normalizedInput["points"];
   fixedDe = msEvaluationParameterizedDE[de, parameterRules, coordinateSymbols];
   boundaryTargetRules = Join[First[points]["coordinate"], parameterRules];
-  boundary = MSBoundaryData[
-    context, boundaryTargetRules,
+  boundary = msBuildBoundary[
+    context, boundaryTargetRules, regulatorData["powers"],
     Sequence @@ FilterRules[Normal[optionValues], Options[MSBoundaryData]]
   ];
   If[Head[boundary] === Failure, Return[boundary]];
@@ -789,7 +875,7 @@ msPrepareEpEvaluationTask[
     "points" -> points, "segments" -> segments, "boundary" -> boundary,
     "de" -> de, "configuration" -> configuration,
     "runtimeDirectory" -> runtimeDirectory, "pythonExecutable" -> pythonExecutable,
-    "inputData" -> inputData|>
+    "inputData" -> inputData, "regulatorData" -> regulatorData|>
 ];
 
 
@@ -798,7 +884,7 @@ msFinalizeEpEvaluationTask[task_Association, imported_Association] := Module[
   If[Lookup[imported, "status", None] =!= "success",
     Return[msFailure["FlintNDEPathEvaluationFailed", <|"backend" -> imported|>]]
   ];
-  pointResults = msEvaluationPointResults[task["points"], imported];
+  pointResults = msEvaluationPointResults[task["points"], imported, task["de"], task["parameterRules"], task["regulatorData"]];
   <|
     "status" -> "computed",
     "executionAction" -> imported["executionAction"],
@@ -844,13 +930,7 @@ msEvaluateEpBatch[
     Association[Options[MSEvaluatePath]],
     Association[FilterRules[{opts}, Options[MSEvaluatePath]]]
   ];
-  tasks = msPrepareEpEvaluationTask[
-    context,
-    pointSequence,
-    Join[optionValues, <|
-      ParameterRules -> (optionValues[ParameterRules] /. epSymbol -> #)
-    |>]
-  ] & /@ epValues;
+  tasks = msPrepareEpEvaluationTask[context, pointSequence, optionValues, {epSymbol -> #}] & /@ epValues;
   failure = FirstCase[tasks, _Failure, None];
   If[failure =!= None, Return[failure]];
   pythonExecutables = DeleteDuplicates[Lookup[tasks, "pythonExecutable"]];
@@ -970,8 +1050,9 @@ msEpLaurentSupportCertificate[
   If[Lookup[de, "dlogStatus", None] =!= "certifiedByFormulaChecks",
     Return[msFailure["CertifiedDLogRequired", <||>]]
   ];
-  parameterRules = msEvaluationParameterRules[optionValues[ParameterRules]];
+  parameterRules = msEvaluationParameterRules[optionValues[ParameterRules], {epSymbol}];
   If[Head[parameterRules] === Failure, Return[parameterRules]];
+  parameterRules = msResolveParameterValues[parameterRules];
   normalizedInput = msEvaluationPointSequenceNormalize[
     context, de, pointSequence, parameterRules, regularProbeRules,
     optionValues[MessageLanguage]
@@ -1186,6 +1267,9 @@ msEpSeriesPointValues[epBatch_Association] := Module[{evaluations},
   If[
     ! AllTrue[evaluations, AssociationQ[#] && # ["status"] === "computed" &],
     Return[msFailure["EpSeriesPointEvaluationFailed", <|"batch" -> epBatch|>]]
+  ];
+  If[AnyTrue[evaluations, !VectorQ[#["values"], NumberQ] &],
+    Return[msFailure["EpSeriesNonfiniteEndpoint", <|"pointEvaluations" -> epBatch["results"]|>]]
   ];
   Lookup[Lookup[evaluations, "flintNDE"], "finalValues"]
 ];

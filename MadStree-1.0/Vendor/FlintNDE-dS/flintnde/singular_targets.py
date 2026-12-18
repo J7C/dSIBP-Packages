@@ -16,6 +16,15 @@ from .singularities import RationalMatrixSystem
 
 
 @dataclass(frozen=True)
+class MatchedSeries:
+    """保留合并前每列的指标根、匹配常数及首阶和极限相关的原基贡献。"""
+
+    root: GaussianRational | acb
+    constant: acb
+    coefficients: dict[tuple[int, int], acb_mat]
+
+
+@dataclass(frozen=True)
 class SingularTargetResult:
     """保存奇点目标的分量值、分类和局部诊断。"""
 
@@ -27,6 +36,7 @@ class SingularTargetResult:
     match_log: acb = field(repr=False, compare=False)
     match_norm: arb = field(repr=False, compare=False)
     tolerance: arb = field(repr=False, compare=False)
+    series: tuple[MatchedSeries, ...] = field(default=(), repr=False, compare=False)
 
     def resolve_cancellations(self, reference: SingularTargetResult) -> tuple[SingularTargetResult, SingularTargetResult]:
         """仅对同一匹配点、同一分支的两阶发散项作数值判零，不改变输运向量。"""
@@ -67,8 +77,9 @@ class SingularTargetResult:
                 evidence.append([row, str(key[0]), key[1], contribution, ratio])
             report = {**result.report, "refinementZeroTerms": evidence,
                       "relativeContributionThreshold": threshold.str(10)}
-            return _classify(terms, len(result.values), result.tolerance, result.match_log,
-                             result.match_norm, report)
+            filtered_result = _classify(terms, len(result.values), result.tolerance, result.match_log,
+                                        result.match_norm, report)
+            return replace(filtered_result, series=result.series)
 
         return filtered(self), filtered(reference)
 
@@ -179,8 +190,8 @@ _Terms = dict[tuple[GaussianRational, int], acb_mat]
 
 
 def _matched_terms(system: RationalMatrixSystem, basis: LocalSolutionBasis,
-                   constants: acb_mat, order: int) -> _Terms:
-    """只展开到原基中最后一个实部非正的幂，保留共振与 Jordan 的所有 log 项。"""
+                   constants: acb_mat, order: int) -> tuple[_Terms, tuple[MatchedSeries, ...]]:
+    """极限只用实部非正项；另存各列首阶，避免正幂分支从匹配记录中消失。"""
     if basis.method not in ("regular_singular_power_log", "fuchsian_reduced_power_log"):
         raise ValueError("singular limit requires a power-log basis in the original variables")
     center = gaussian_rational(basis.manifest["center_exact"])
@@ -192,43 +203,53 @@ def _matched_terms(system: RationalMatrixSystem, basis: LocalSolutionBasis,
         gauges = reduction.transformation.laurent_coefficients_exact()
     manifest = basis.manifest["frobenius"]
     minimum = min(gaussian_rational(r).real for r in manifest["roots_exact"]) + min(gauges)
-    if minimum > 0:
-        return {}
-    required = int((-minimum).floor())
+    required = max(0, int((-minimum).floor()))
     if required > order:
         raise ValueError(f"singular limit requires at least order {required} in the original basis")
     depth = max(1, required)
     local = system.regular_singular_system_at(center, depth, allow_ordinary=True)
     series = build_exact_power_log_series(local, manifest, depth)
     terms: _Terms = {}
+    columns = []
     for col, (root, degrees) in enumerate(zip(series.roots, series.coefficients, strict=True)):
+        entries = {}
+        columns.append(MatchedSeries(root, constants[col, 0], entries))
         for n, logs in enumerate(degrees):
             for shift, matrix in gauges.items():
                 power = root + n + shift
-                if power.real > 0:
+                if power.real > 0 and (n or matrix is not None):
                     continue
                 for k, vector in enumerate(logs):
                     coefficient = vector if matrix is None else matrix * vector
                     if coefficient.is_zero:
                         continue
-                    key = power, k
-                    if key not in terms:
-                        terms[key] = acb_mat(system.dimension, 1)
-                    terms[key] += coefficient.to_acb() * constants[col, 0]
-    return terms
+                    contribution = coefficient.to_acb() * constants[col, 0]
+                    index = n + shift, k
+                    entries[index] = entries[index] + contribution if index in entries else contribution
+                    if power.real <= 0:
+                        key = power, k
+                        if key not in terms:
+                            terms[key] = acb_mat(system.dimension, 1)
+                        terms[key] += contribution
+    return terms, tuple(columns)
 
 
 def jump_limit_terms(exponents: list[acb], series: list[list[acb_mat]],
-                     constants: acb_mat, gate: arb) -> _Terms:
+                     constants: acb_mat, gate: arb) -> tuple[_Terms, tuple[MatchedSeries, ...]]:
     """数值折跃只接受无 log 的已分离谱；临界幂不能按近似相等合并。"""
     terms: _Terms = {}
+    columns = []
     for col, (root, coefficients) in enumerate(zip(exponents, series, strict=True)):
+        entries = {}
+        columns.append(MatchedSeries(root, constants[col, 0], entries))
         if not root.real + len(coefficients) > 0:
             raise ValueError("insufficient singularity-jump order for the limit")
         for n, coefficient in enumerate(coefficients):
             shifted = root + n
             if not shifted.real.is_zero() and not abs(shifted.real) > gate:
                 raise ValueError("uncertain real part of a singular exponent; use the exact route")
+            if n == 0 or not shifted.real > 0:
+                entries[n, 0] = coefficient * constants[col, 0]
             if shifted.real > 0:
                 break
             if not shifted.imag.is_zero() and not abs(shifted.imag) > gate:
@@ -236,8 +257,8 @@ def jump_limit_terms(exponents: list[acb], series: list[list[acb_mat]],
             key = GaussianRational(shifted.real.mid().fmpq(), shifted.imag.mid().fmpq()), 0
             if key not in terms:
                 terms[key] = acb_mat(constants.nrows(), 1)
-            terms[key] += coefficient * constants[col, 0]
-    return terms
+            terms[key] += entries[n, 0]
+    return terms, tuple(columns)
 
 
 def singular_value_difference(primary, reference) -> arb | None:
@@ -380,8 +401,9 @@ def evaluate_singular_target(
         for exponent in sample_exponents
     ]
     vectors = [basis.evaluate(local) * constants for local in samples]
-    return classify_singular_terms(
-        _matched_terms(system, basis, constants, order),
+    terms, columns = _matched_terms(system, basis, constants, order)
+    result = classify_singular_terms(
+        terms,
         vectors,
         target_point=target_point,
         match_log=(start - pole).log(),
@@ -393,3 +415,4 @@ def evaluate_singular_target(
         sample_scale=sample_scale,
         convergence_radius=convergence_radius,
     )
+    return replace(result, series=columns)

@@ -1569,8 +1569,9 @@ def transport_planned_path(
                     * constants
                     for exponent in sample_exponents
                 ]
+                terms, columns = jump_limit_terms(basis.exponents, basis.series, constants, basis.gate_tolerance)
                 singular_result = classify_singular_terms(
-                    jump_limit_terms(basis.exponents, basis.series, constants, basis.gate_tolerance),
+                    terms,
                     singular_vectors,
                     target_point=jump.pole.str(retained_serialization_digits()),
                     match_log=incoming_local.log() + acb(0, two_pi * incoming_winding),
@@ -1596,6 +1597,8 @@ def transport_planned_path(
                             "user_point_index": assignment["user_point_index"],
                             "source": assignment["source"],
                             "_local_result": singular_result,
+                            "matched_series": columns,
+                            "limit_terms": singular_result.terms,
                             "values": singular_result.values,
                             "component_classifications": (
                                 singular_result.component_classifications
@@ -1866,7 +1869,7 @@ def transport_planned_path_refined(
             if low.component_classifications != high.component_classifications:
                 raise SingularityJumpError("primary/reference singular-target classifications do not agree")
             for item, local in ((primary_item, low.checked_against(high)), (reference_item, high)):
-                item.update(values=local.values, classification=local.classification,
+                item.update(values=local.values, limit_terms=local.terms, classification=local.classification,
                             component_classifications=local.component_classifications, report=local.report)
             delta = singular_value_difference(primary_item["values"], reference_item["values"])
             if delta is None:
