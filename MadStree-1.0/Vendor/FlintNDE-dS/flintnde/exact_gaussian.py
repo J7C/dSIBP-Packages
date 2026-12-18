@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import math
+import os
 import re
 from dataclasses import dataclass
 from fractions import Fraction
@@ -15,10 +16,31 @@ from typing import Any, Iterable
 
 from flint import acb, acb_mat, arb, fmpq, fmpq_mat, fmpq_poly
 
+# G13 包装层快路径总开关：FH_GAUSSIAN_FAST=0 恢复改前的逐层解析语义（A/B 与
+# 回归对照用）。开关在导入时读取一次，测试通过改写本模块属性切换。
+_FAST_PATHS = os.environ.get("FH_GAUSSIAN_FAST", "1") == "1"
+
+# 递推阶数、二项式系数与移位乘子几乎全落在小整数范围；fmpq 是不可变对象，
+# 预转换表避免每次 int→fmpq 的重复构造（fmpq(i) 约 105 ns，表查约 22 ns）。
+_INT_FMPQ = {value: fmpq(value) for value in range(-256, 257)}
+
+
+def _fast_int_fmpq(value: int) -> fmpq:
+    """小整数走预转换表，表外整数现场构造 ``fmpq``。"""
+
+    cached = _INT_FMPQ.get(value)
+    return fmpq(value) if cached is None else cached
+
 
 def _real_rational(value: Any, field_name: str) -> fmpq:
     """把一个无虚部精确标量转换为 ``fmpq``，并拒绝机器数。"""
 
+    if type(value) is fmpq:
+        return value
+    # Python int 是逐阶递推和零矩阵构造的最常见输入；直接进 fmpq，
+    # 跳过 str/Fraction 解析（``type is`` 同时排除 bool 子类，维持拒绝布尔）。
+    if type(value) is int:
+        return _fast_int_fmpq(value) if _FAST_PATHS else fmpq(value)
     if isinstance(value, fmpq):
         return value
     if isinstance(value, (float, complex, acb, arb)):
@@ -45,6 +67,11 @@ class GaussianRational:
     imag: fmpq = fmpq(0)
 
     def __init__(self, real: Any = 0, imag: Any = 0) -> None:
+        # (fmpq, fmpq) 是算术回包的主流形态：直接落字段，跳过逐参解析链。
+        if _FAST_PATHS and type(real) is fmpq and type(imag) is fmpq:
+            object.__setattr__(self, "real", real)
+            object.__setattr__(self, "imag", imag)
+            return
         object.__setattr__(self, "real", _real_rational(real, "real part"))
         object.__setattr__(self, "imag", _real_rational(imag, "imaginary part"))
 
@@ -85,6 +112,9 @@ class GaussianRational:
         return candidate
 
     def __add__(self, other: Any) -> GaussianRational:
+        # 已知精确对象走直接字段路径，跳过 gaussian_rational 解析包装。
+        if _FAST_PATHS and type(other) is GaussianRational:
+            return GaussianRational(self.real + other.real, self.imag + other.imag)
         right = gaussian_rational(other)
         return GaussianRational(self.real + right.real, self.imag + right.imag)
 
@@ -94,12 +124,20 @@ class GaussianRational:
         return GaussianRational(-self.real, -self.imag)
 
     def __sub__(self, other: Any) -> GaussianRational:
+        # 直接字段相减，避免"取负再相加"的两次额外构造。
+        if _FAST_PATHS and type(other) is GaussianRational:
+            return GaussianRational(self.real - other.real, self.imag - other.imag)
         return self + (-gaussian_rational(other))
 
     def __rsub__(self, other: Any) -> GaussianRational:
         return gaussian_rational(other) - self
 
     def __mul__(self, other: Any) -> GaussianRational:
+        if _FAST_PATHS and type(other) is GaussianRational:
+            return GaussianRational(
+                self.real * other.real - self.imag * other.imag,
+                self.real * other.imag + self.imag * other.real,
+            )
         right = gaussian_rational(other)
         return GaussianRational(
             self.real * right.real - self.imag * right.imag,
@@ -152,6 +190,9 @@ def gaussian_rational(value: Any = 0, imag: Any | None = None) -> GaussianRation
         return GaussianRational(value, imag)
     if isinstance(value, GaussianRational):
         return value
+    # 纯 int 标量是递推乘子的常见输入；直接构造，避免误入字符串解析分支。
+    if _FAST_PATHS and type(value) is int:
+        return GaussianRational(_fast_int_fmpq(value))
     if isinstance(value, dict):
         unknown = set(value) - {"real", "imag"}
         if unknown:

@@ -547,6 +547,25 @@ def attempt_fuchsian_reduction(
     """
 
     center = gaussian_rational(point)
+    # 判定完全 exact，与阶数和精度无关；同一 (系统, 中心) 的重复请求
+    # （预检 + 生产）共享一次计算。
+    reduction_cache = getattr(system, "_fuchsian_reduction_cache", None)
+    if reduction_cache is None:
+        reduction_cache = {}
+        object.__setattr__(system, "_fuchsian_reduction_cache", reduction_cache)
+    cache_key = str(center)
+    cached = reduction_cache.get(cache_key)
+    if cached is not None:
+        return cached
+    result = _attempt_fuchsian_reduction_uncached(system, center)
+    reduction_cache[cache_key] = result
+    return result
+
+
+def _attempt_fuchsian_reduction_uncached(
+    system: RationalMatrixSystem,
+    center: Any,
+) -> FuchsianReductionResult:
     original_order = system.pole_order_at(center)
     identity = MoserBalanceTransformation(center, system.dimension)
     if original_order <= 1:

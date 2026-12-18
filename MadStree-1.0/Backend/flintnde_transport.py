@@ -741,116 +741,30 @@ def _rational_system(
     )
 
 
-def _isolated_roots(coefficients: list[Any]) -> list[tuple[Any, int]] | None:
-    """把互素多项式的根隔离成 (root, multiplicity)；任一环节不满足返回 None。
-
-    零根按系数表前导零个数精确剥离；一次因子用精确 Q(i) 除法；二次、三次因子
-    用 acb 球根隔离并验证 |N(r)| 含 0、根数等于次数（squarefree）。代数根一律
-    以认证小数包络表示，不进入符号层。
-    """
-
-    from flint import acb, acb_poly, arb, ctx
-
-    zero_multiplicity = 0
-    while zero_multiplicity < len(coefficients) - 1 and coefficients[zero_multiplicity].is_zero:
-        zero_multiplicity += 1
-    core = coefficients[zero_multiplicity:]
-    degree = len(core) - 1
-    if degree <= 0:
-        roots = []
-    elif degree == 1:
-        roots = [(-core[0] / core[1]).to_acb()]
-    else:
-        values = [value.to_acb() for value in core]
-        polynomial = acb_poly(values)
-        # tol 达到 prec 一半量级时，roots 内部默认 maxprec 不够，需显式放大重试。
-        tolerance = arb(10) ** (-(ctx.prec // 2))
-        isolated = None
-        for maxprec in (4 * ctx.prec, 8 * ctx.prec):
-            try:
-                isolated = polynomial.roots(tolerance, maxprec)
-                break
-            except (ValueError, ZeroDivisionError):
-                continue
-        if isolated is None or len(isolated) != degree:
-            return None
-        for root in isolated:
-            if not polynomial(root).contains(0):
-                return None
-        roots = isolated
-    result = []
-    if zero_multiplicity:
-        result.append((acb(0), zero_multiplicity))
-    result.extend((root, 1) for root in roots)
-    return result
-
-
 def _boundary_letters_to_system(
     records: list[dict[str, Any]], dimension: int, tensor_system: Any, name: str
-) -> Any | None:
-    """按 d Log[N/D] 分解装配边界 letter 快速系统；不满足前置条件返回 None。
+) -> Any:
+    """保留原多项式及所有 source 贡献；规划仍使用已认证的有理系统。"""
+    from flintnde import gaussian_rational
+    from flintnde.exact_gaussian import GaussianMatrix
+    from flintnde.polynomial_letters import PolynomialLetterSystem
 
-    d Log[N(t)/D(t)] 的极点在 N 的根（留数 +R）与 D 的根（留数 -R），重数按
-    因子幂次计入；不同 letter 的同名极点按球包含合并。矩阵结构保留整块直积
-    张量形式，不构造全局稠密留数。
-    """
-
-    from flint import acb_mat
-    from flintnde import PartialFractionSystem, gaussian_rational
-    from flintnde.block_operators import BlockResidues, compile_block_residue
-
-    max_degree = 3
-    poles: list[Any] = []
-    term_buckets: list[list[Any]] = []
+    merged = {}
     for record in records:
-        numerator = [gaussian_rational(item) for item in record["numerator"]]
-        denominator = [gaussian_rational(item) for item in record["denominator"]]
-        if max(len(numerator), len(denominator)) - 1 > max_degree:
-            return None
-        contribution_terms = [
-            tensor_system.residue_entries((contribution,))
-            for contribution in _tensor_contributions_of(record["contributions"])
-        ]
-        if not contribution_terms:
-            continue
-        for coefficients, sign in ((numerator, 1), (denominator, -1)):
-            if len(coefficients) == 1:
+        entries = tensor_system.residue_entries(_tensor_contributions_of(record["contributions"]))
+        residue = GaussianMatrix.from_records([
+            [entries.get((row, column), 0) for column in range(dimension)]
+            for row in range(dimension)])
+        for key, sign in (("numerator", 1), ("denominator", -1)):
+            polynomial = [gaussian_rational(item) for item in record[key]]
+            while len(polynomial) > 1 and polynomial[-1].is_zero:
+                polynomial.pop()
+            if len(polynomial) == 1:
                 continue
-            roots = _isolated_roots(coefficients)
-            if roots is None:
-                return None
-            for root, multiplicity in roots:
-                index = next(
-                    (position for position, pole in enumerate(poles)
-                     if (root - pole).contains(0)),
-                    None,
-                )
-                if index is None:
-                    poles.append(root)
-                    term_buckets.append([])
-                    index = len(poles) - 1
-                terms = (
-                    contribution_terms if sign == 1
-                    else [{position: -value for position, value in term.items()}
-                          for term in contribution_terms]
-                )
-                for _ in range(multiplicity):
-                    term_buckets[index].extend(terms)
-    partition = tuple(
-        (sector.first_global_index, sector.dimension) for sector in tensor_system.sectors
-    )
-    try:
-        residues = BlockResidues(tuple(
-            compile_block_residue(dimension, partition, terms) for terms in term_buckets
-        ))
-        return PartialFractionSystem(
-            constant=acb_mat(dimension, dimension),
-            residues=residues,
-            poles=tuple(poles),
-            name=name,
-        )
-    except ValueError:
-        return None
+            leading = polynomial[-1]
+            polynomial = tuple(value / leading for value in polynomial)
+            merged[polynomial] = merged.get(polynomial, GaussianMatrix.zero(dimension, dimension)) + residue * sign
+    return PolynomialLetterSystem(tuple((p, r) for p, r in merged.items() if not r.is_zero), dimension, name=name)
 
 
 def _boundary_letters_match(fast_system: Any, system: Any, probes: list[Any]) -> bool:
@@ -879,12 +793,7 @@ def _boundary_letters_match(fast_system: Any, system: Any, probes: list[Any]) ->
 def _initial_vectors(
     data: dict[str, Any], digits: int, tensor_system: Any
 ) -> tuple[Any, Any | None, dict[str, Any]]:
-    """分别构造主链与参考链初值；有限精确边界只需保存一份。
-
-    边界请求携带 letter list 时，先装配极点递推快速系统并在探针点对表；
-    任一环节失败即回退现行 Cauchy 路线，路径规划与 Frobenius 构造始终
-    使用精确有理系统。
-    """
+    """用完整多项式 letters 初始化物理边界；路径与谱门禁仍由有理系统认证。"""
 
     from flint import acb, acb_mat
     from flintnde import (
@@ -921,13 +830,7 @@ def _initial_vectors(
     def _launch(numerical: bool):
         """按 exact 或小数化数值路线建立边界路径、letter 快速系统并完成输运。"""
 
-        launch_path = build_adaptive_path(
-            system, NamedPoint("madstree_boundary", start), NamedPoint("madstree_anchor", target),
-            path_name="madstree_boundary_to_anchor", max_step_over_radius=0.45,
-            singularity_mode="avoid", message_language=data["messageLanguage"],
-            numerical_roots=known_roots if numerical else None,
-            numerical_precision_digits=numerical_digits if numerical else None,
-        )
+        launch_system = system
         launch_fast = None
         if boundary.get("letters"):
             launch_fast = _boundary_letters_to_system(
@@ -935,10 +838,30 @@ def _initial_vectors(
                 data["masterDigest"] + "-boundary-letters",
             )
             if launch_fast is not None:
-                probes = [(launch_path[index] + launch_path[index + 1]) / 2
-                          for index in (0, len(launch_path) - 2)]
-                if not _boundary_letters_match(launch_fast, system, probes):
-                    launch_fast = None
+                from dataclasses import replace
+                poles = tuple(item.location for item in system.singularity_inventory().finite if item.location is not None)
+                launch_fast = replace(launch_fast, poles=poles)
+                if not numerical:
+                    # exact 路线在建路径前就把 letters 挂上系统：路径预检直接走
+                    # 快速局部提取，并与生产链共用同一系统对象，奇点清单/局部
+                    # 系统/manifest 缓存跨预检-生产命中。数值 Frobenius 路线需要
+                    # 完整解析系数提取，不得挂 letters。
+                    launch_system = replace(system, polynomial_letters=launch_fast)
+        launch_path = build_adaptive_path(
+            launch_system, NamedPoint("madstree_boundary", start), NamedPoint("madstree_anchor", target),
+            path_name="madstree_boundary_to_anchor", max_step_over_radius=0.45,
+            singularity_mode="avoid", message_language=data["messageLanguage"],
+            numerical_roots=known_roots if numerical else None,
+            numerical_precision_digits=numerical_digits if numerical else None,
+        )
+        if launch_fast is not None:
+            probes = [(launch_path[index] + launch_path[index + 1]) / 2
+                      for index in (0, len(launch_path) - 2)]
+            if not _boundary_letters_match(launch_fast, system, probes):
+                raise ValueError("polynomial letters do not match the full boundary connection")
+            if not numerical and launch_path._working_system.polynomial_letters is not launch_fast:
+                # 无穷远端点映射会生成新的工作系统；确保生产链同样携带 letters。
+                launch_path._working_system = replace(launch_path._working_system, polynomial_letters=launch_fast)
         # 物理权重在首个匹配点先行合成（U(Yw)=(UY)w），普通段只输运该向量；
         # 权重合成次序改变会使结果在球算术舍入级别偏离全列输运后合成。
         launch_result = transport_frobenius_boundaries_refined(
@@ -980,6 +903,7 @@ def _initial_vectors(
         "letterFastPath": fast_system is not None,
         "letterPoleCount": len(fast_system.poles) if fast_system is not None else 0,
         "boundaryColumnWeights": True,
+        "targetRelativeErrorMet": all(result["target_relative_error_met"]),
     }
 
 
@@ -1059,23 +983,12 @@ def _value_record(value: Any, digits: int) -> dict[str, Any]:
 
 
 def _singular_result_difference(primary: Any, reference: Any) -> tuple[Any, str | None]:
-    """比较末端奇点主/参考结果；发散状态只允许逐分量完全一致。"""
-
-    from flint import arb
+    """分类相同不代表有可比的有限极限。"""
+    from flintnde.singular_targets import singular_value_difference
 
     if primary.component_classifications != reference.component_classifications:
-        return arb(0), "primary/reference singular-target classifications do not agree"
-    difference = arb(0)
-    for primary_value, reference_value in zip(primary.values, reference.values):
-        if isinstance(primary_value, str) or isinstance(reference_value, str):
-            if primary_value != reference_value:
-                return difference, "primary/reference singular-target divergence states do not agree"
-            continue
-        denominator = max(
-            arb(1), abs(reference_value), key=lambda item: float(item.mid())
-        )
-        difference = max(difference, abs(primary_value - reference_value) / denominator)
-    return difference, None
+        return None, "primary/reference singular-target classifications do not agree"
+    return singular_value_difference(primary.values, reference.values), None
 
 
 def _letters_to_rational_system(
@@ -1124,7 +1037,7 @@ def _run(data: dict[str, Any]) -> dict[str, Any]:
     if reference_vector is None:
         reference_vector = acb_mat(primary_vector)
     segments_out = []
-    all_met = True
+    all_met = boundary_report.get("targetRelativeErrorMet", True)
     primary_seconds = 0.0
     reference_seconds = 0.0
     planning_seconds = 0.0
@@ -1293,6 +1206,7 @@ def _run(data: dict[str, Any]) -> dict[str, Any]:
                 rational_system, match_plan.match_point, reference_vector, target_exact,
                 order=data["referenceOrder"], target_relative_error=data["targetRelativeError"],
             )
+            primary_singular, reference_singular = primary_singular.resolve_cancellations(reference_singular)
             singular_difference, singular_error = _singular_result_difference(
                 primary_singular, reference_singular
             )
@@ -1307,7 +1221,12 @@ def _run(data: dict[str, Any]) -> dict[str, Any]:
                     "referenceClassification": reference_singular.classification,
                     "terminalSingularMatch": match_plan.report,
                 }
-            singular_met = bool(singular_difference < arb(data["targetRelativeError"]))
+            primary_singular = primary_singular.checked_against(reference_singular)
+            singular_met = singular_difference is not None and bool(
+                singular_difference < arb(data["targetRelativeError"])
+            )
+            if terminal_result is not None:
+                singular_met = singular_met and terminal_transport_met is not False
             all_met = all_met and singular_met
             met = singular_met if met is None else bool(met) and singular_met
             point_records.append({
@@ -1323,7 +1242,9 @@ def _run(data: dict[str, Any]) -> dict[str, Any]:
                 "coordinate": _point_record(target, digits),
                 **primary_singular.report,
                 "referenceClassification": reference_singular.classification,
-                "primaryReferenceRelativeDifference": singular_difference.str(digits),
+                "primaryReferenceRelativeDifference": (
+                    None if singular_difference is None else singular_difference.str(digits)
+                ),
                 "targetRelativeErrorMet": singular_met,
                 "terminalSingularMatch": match_plan.report,
             })
@@ -1344,7 +1265,11 @@ def _run(data: dict[str, Any]) -> dict[str, Any]:
             difference_candidates.append(singular_difference)
         if terminal_result is not None:
             difference_candidates.append(terminal_result["relative_difference_inf"])
-        segment_difference = max(difference_candidates) if difference_candidates else None
+        segment_difference = None
+        if difference_candidates and None not in difference_candidates:
+            segment_difference = arb(0)
+            for candidate in difference_candidates:
+                segment_difference = segment_difference.max(candidate.upper())
         point_records.sort(key=lambda item: item["userIndex"])
         segments_out.append({
             "segmentIndex": segment_index,

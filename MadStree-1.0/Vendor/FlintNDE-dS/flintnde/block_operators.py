@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -255,17 +257,21 @@ class BlockResidues(Sequence):
         """按全局行汇总各输出块，避免 Python 逐元素 gather/scatter。
 
         source 打包用整行拼接；每个输出块在 C 层完成乘法和缩放后，单一贡献行
-        直接引用，多贡献行用一次 C 层小矩阵求和。acb 算术不经过逐元素接口。
+        直接引用，多贡献行有两条汇总路线：C 路线（每目的地一次小矩阵构造＋
+        ones 乘＋表化）；折叠路线（``FH_BLOCK_ASSEMBLY`` 缺省开）用 Python
+        zip 行和替代三连派发，并把除数 (n+1) 合并到装配完成后一次施加。
+        折叠路线只重排标量除法与求和的结合序，求和遍历顺序与 C 路线一致。
         """
 
         dimension, rhs_count = initial.nrows(), initial.ncols()
+        fast_rows = os.environ.get("FH_BLOCK_ASSEMBLY", "1") == "1"
         solution = [acb_mat(initial)]
         for degree in range(order):
             current = solution[degree]
             current_table = None
             packed_cache: dict[Layout, acb_mat] = {}
             divisor = acb(degree + 1)
-            scaled_tables = []
+            group_tables = []
             for group_index, (rows, sources) in enumerate(self.groups):
                 accumulated = None
                 for source_index, (columns, actions) in enumerate(sources):
@@ -286,7 +292,28 @@ class BlockResidues(Sequence):
                         state = (source_states[action_index] - matrix * source) / offsets[pole_index]
                         source_states[action_index] = state
                         accumulated = state if accumulated is None else accumulated + state
-                scaled_tables.append((accumulated / divisor).table())
+                group_tables.append(
+                    accumulated.table() if fast_rows else (accumulated / divisor).table()
+                )
+            if fast_rows:
+                next_rows = []
+                for plan in self.row_plans:
+                    if not plan:
+                        # 该输出行在当前留数算子里没有贡献；无多项式时系数严格为零。
+                        next_rows.append([acb(0)] * rhs_count)
+                        continue
+                    group_index, row, spectator = plan[0]
+                    total = group_tables[group_index][row][
+                        spectator * rhs_count:(spectator + 1) * rhs_count
+                    ]
+                    for group_index, row, spectator in plan[1:]:
+                        contribution = group_tables[group_index][row][
+                            spectator * rhs_count:(spectator + 1) * rhs_count
+                        ]
+                        total = [left + right for left, right in zip(total, contribution)]
+                    next_rows.append(total)
+                solution.append(acb_mat(next_rows) / divisor)
+                continue
             next_rows = []
             for plan in self.row_plans:
                 if not plan:
@@ -295,12 +322,12 @@ class BlockResidues(Sequence):
                     continue
                 if len(plan) == 1:
                     group_index, row, spectator = plan[0]
-                    next_rows.append(scaled_tables[group_index][row][
+                    next_rows.append(group_tables[group_index][row][
                         spectator * rhs_count:(spectator + 1) * rhs_count
                     ])
                     continue
                 stack = acb_mat([
-                    scaled_tables[group_index][row][
+                    group_tables[group_index][row][
                         spectator * rhs_count:(spectator + 1) * rhs_count
                     ]
                     for group_index, row, spectator in plan

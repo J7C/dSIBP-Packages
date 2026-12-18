@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, ClassVar
 
 from flint import acb, acb_mat, arb
 
@@ -134,6 +134,8 @@ class PartialFractionSystem:
     poles: tuple[acb, ...]
     polynomial_coefficients: tuple[acb_mat, ...] = ()
     name: str = "partial-fraction-system"
+    # 普通段递推方法标签；子类（massive affine 等）覆盖以在 report 中区分车道。
+    recurrence_method: ClassVar[str] = "pole_recurrence"
 
     def __post_init__(self) -> None:
         dimension = self.constant.nrows()

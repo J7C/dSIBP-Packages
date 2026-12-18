@@ -102,6 +102,9 @@ int main(int argc, char** argv) {
             result = fnde::run_batch(raw, options);
         } else if (schema == "flintnde_engine_evaluate_v1") {
             result = fnde::run_request(fjson::parse(raw), options);
+        } else if (schema == "flintnde_engine_vertex_affine_v1") {
+            // letter_finite_history 测试树 A/B 扩展：顶点 affine 本征车道批量递推。
+            result = fnde::run_vertex_affine(fjson::parse(raw));
         } else if (schema == "flintnde_engine_ep_series_control_v1") {
             // 结构化拒绝：引擎只复刻数值输运合同。
             fjson::Value refusal;

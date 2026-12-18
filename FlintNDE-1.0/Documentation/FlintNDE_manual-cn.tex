@@ -1308,10 +1308,8 @@ $|\Delta z|/R\leq\texttt{max\_step\_over\_radius}$。可衔接的内部极点给
 普通匹配点。它只做规划；两条链都必须先输运到公共匹配点。\\
 \texttt{evaluate\_singular\_}\newline\texttt{target} & 参数为精确系统、同一分支上的普通
 \texttt{initial\_point}、输运后的 \texttt{initial\_vector} 和奇点 \texttt{target\_point}；仅限关键字的
-\texttt{order=48}、\texttt{target\_relative\_error=1e-25} 和
-\texttt{sample\_exponents=(8,12,16,20,24)}。它通过认证的局部幂--对数基求值，不做数值绕行：有限分量
-返回最后一个局部采样，真实极点或零阶对数发散分量返回文本 \texttt{Infinity}。
-\texttt{SingularTargetResult} 给出逐分量分类，以及采样量级、指数和局部基阶数。\\
+\texttt{order=48}、\texttt{target\_relative\_error=None}（随精度设定）和
+\texttt{sample\_exponents=(8,12,16,20,24)}。匹配后在原基合并同幂同对数项，正实部幂趋零，有限值取零幂无对数项。采样仅作诊断。幂或对数发散、纯振荡、未定分别返回 \texttt{Infinity}、\texttt{Oscillatory}、\texttt{Indeterminate}。双阶判零要求主阶发散项在匹配点的模除以参考向量无穷范数不超过目标误差的 $0.9$ 次幂，且参考系数模不超过主阶的十分之一。此判据与窄含零球均非恒等证明。非有限值的相对差未定义，不能通过精度检查。\\
 \texttt{planned\_path\_to\_json}; \texttt{planned\_path\_from\_json} & 序列化使用仅限关键字的
 \texttt{digits=None}（缺省跟随配置的工作精度位数；下限 20），并恢复 \texttt{PlannedPath}。执行器按当前系统的极点校验记录，不得重新
 运行规划器；给出 \texttt{system} 时，极点编号和坐标必须一致。\\

@@ -1644,12 +1644,7 @@ transported to the common match point. \\
 \texttt{evaluate\_singular\_}\newline\texttt{target} & Parameters are an exact system, an
 ordinary \texttt{initial\_point} on the same branch, the transported \texttt{initial\_vector},
 and the singular \texttt{target\_point}; keyword-only \texttt{order=48},
-\texttt{target\_relative\_error=1e-25}, and \texttt{sample\_exponents=(8,12,16,20,24)}.  It
-evaluates through the certified local power--log basis without numerical detours: finite
-components return the last local sample, while true-pole or zero-order log-divergent
-components return the text \texttt{Infinity}.  The \texttt{SingularTargetResult} reports
-per-component classifications together with sample magnitudes, exponents, and the local
-basis order. \\
+\texttt{target\_relative\_error=None} (precision scaled), and \texttt{sample\_exponents=(8,12,16,20,24)}. Combine matched terms of equal power and log degree in the original basis. Positive real powers vanish; finite limits are the log-free constant terms. Samples are diagnostic only. Power or log growth, pure oscillation and unresolved limits return \texttt{Infinity}, \texttt{Oscillatory} and \texttt{Indeterminate}, respectively. In refinement, a divergent term must contribute at most $\varepsilon^{0.9}$ of the reference infinity norm at the match point and its coefficient magnitude must drop at least tenfold to count as zero. Like narrow balls containing zero, this is numerical evidence only. Nonfinite results have no relative difference and cannot pass an accuracy target. \\
 \texttt{planned\_path\_to\_json}; \texttt{planned\_path\_from\_json} & Serialization with
 keyword-only \texttt{digits=None} (the default follows the configured working-precision
 digit count; minimum 20) and restoration of a \texttt{PlannedPath}.  The

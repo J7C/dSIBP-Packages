@@ -2,7 +2,7 @@
 
 发布名使用 `FlintNDE`，Python 导入名使用 `flintnde`。
 
-`engine/` 是 C++ 认证双链引擎：基线取独立程序包
+`engine/` 是 C++ 认证双链引擎（本目录随 v0.21 一次性引入）：基线取独立程序包
 package-FlintNDE `v1.02` 引擎（schema `flintnde_engine_*`、十进制 letter 支持），此后按
 MadStree 请求合同独立扩展（`tensorSectors` 结构化 letters、embedded 认证模式等），不与独立
 程序包保持同步。构建产物 `engine/build/flintnde_engine.exe` 不随源码分发，由适配器在运行时
@@ -10,8 +10,8 @@ MadStree 请求合同独立扩展（`tensorSectors` 结构化 letters、embedded
 
 ## 版本更新说明
 
-本目录是 MadStree 的内置后端组件，不设独立版本号，也不维护独立的更新日志。
-`pyproject.toml` 中的
+本目录是 MadStree 的内置后端组件，不设独立版本号，也不维护独立的更新日志；对它的任何
+修改都作为所在 MadStree 版本的增量记入 MadStree 包根 `更新日志.md`。`pyproject.toml` 中的
 `version = "1.0"` 仅为打包字段，随 MadStree 发布身份书写，不作为本组件的独立版本标识。
 
 ## 当前路径与多点求值合同
@@ -19,8 +19,10 @@ MadStree 请求合同独立扩展（`tensorSectors` 结构化 letters、embedded
 ### 奇点目标
 
 `evaluate_singular_target` 复用认证的局部幂对数基，在用户明确命中的有限奇点处分析
-解的局部行为。可去奇点返回 Acb 数值；真实 pole 和零阶 log 发散分量返回文本
-`Infinity`，并在 `SingularTargetResult.report` 中给出逐分量分类、局部阶数和样本诊断。
+解的局部行为。原基中合并同幂同 log 项后，有限值取零幂无 log 项。幂或 log 发散、纯振荡、
+未定分别返回 `Infinity`、`Oscillatory`、`Indeterminate`。样本仅供诊断；窄含零球的数值相消
+在 `SingularTargetResult.report` 中单列，不构成符号证明。非有限值的相对差为 `None`，不能达标。
+两阶匹配时，`resolve_cancellations` 仅对主阶发散项在匹配点相对参考向量无穷范数的贡献不超过目标误差的 0.9 次幂、且参考系数模不超过主阶的 1/10 的项作数值判零。`refinementZeroTerms` 记录行、幂、对数次数、相对贡献和系数模比。有限值仍须独立验精度。
 该接口不调用 NIntegrate，也不把绕行点值冒充奇点处值。目标位置可以是任意 exact
 $\mathbb Q(i)$ 点；分类只读取完整有理矩阵的局部解，不读取变量名、零坐标或上游图信息。
 专项回归把目标平移到 $2+i$，同时保留另一个有限奇点 $5+i$，并在同一个二维系统中得到
@@ -137,10 +139,8 @@ bridge 使用参数列表 `RunProcess` 和显式 `ProcessDirectory`，stdout/std
   正规化参数的幂级数解。
 - `fit_sampled_series`：对调用方已经计算的标量或列矢量样本作 Laurent/Taylor 方阵重构；
   源采样标签可与实际代入的正规化数值点分开指定。
-- `flintnde.regular_point_de`：固定 regulator 后的 pole/residue 系统、Watson 边界、
+- `flintnde.regular_point_de`：固定 regulator 后的 pole/residue 系统、
   普通点输运、认证的 k=0 Frobenius 局部解与 finite part。
-- `flintnde.epsilon_jet_de`：解析 epsilon jet 的普通点输运、联合 epsilon/k 局部解与
-  finite-part 系数，不使用浮点 epsilon 采样拟合。
 
 普通点默认通过 Cauchy 圆周采样和离散 Fourier 投影恢复矩阵 Taylor 系数。该接口
 只要求采样圆内解析，不要求矩阵预先拆成常数项与单极点 residue。
@@ -360,22 +360,13 @@ w_plus_limit = fit_plus.coefficient(0)[0, 0]
 分离。该接口不重算 NDE，也不改变 FLINT 全局精度；全部生产正规化点一次进入方阵
 Vandermonde 求解，不使用最小二乘或伪逆，验证点只用于残差和 fail-closed 门禁。
 
-## 包内 regular-point 与 epsilon-jet DE
+## 包内 regular-point DE
 
 固定 regulator 的矩阵系统从 `flintnde.regular_point_de` 导入。它接收已经完成
-convention 数值代入的 pole/residue payload，提供 Watson 边界、普通点 Taylor 输运、
-由 exact manifest 认证的 `k=0` 局部基和有限部读取。解析 regulator jet 使用同一模块的
-中性 `regulator` 接口。
+convention 数值代入的 pole/residue payload，提供普通点 Taylor 输运、
+由 exact manifest 认证的 `k=0` 局部基和有限部读取。该模块属于 FlintNDE 包，
+调用方只把包根加入导入路径并核对实际模块文件位于该包根之下。
 
-```python
-import flintnde.regular_point_de as regular_de
-import flintnde.epsilon_jet_de as epsilon_de
-```
-
-`flintnde.epsilon_jet_de` 在此基础上处理截断的 epsilon 系数矢量。epsilon 只作为解析
-jet 逐阶进入矩阵、边界和局部递推；普通点输运及联合 epsilon/k Frobenius 解都不需要
-多个浮点 epsilon 样本。两模块均属于 FlintNDE 包，调用方只把包根加入导入路径并核对
-实际模块文件位于该包根之下。
 ## exact Q(i) 输入、奇点清单与统一路径
 
 自动奇点发现不从数值黑箱回归分母。矩阵元应写成 exact rational coefficient records；系数
@@ -796,8 +787,9 @@ dimension * 10^(-precision_digits)
 python -m unittest discover -s tests -v
 ```
 
-Fresh 结果为 `unittest discover 201/201`（含系数球宽 gate 回归 6 例）；
-Wolfram `Needs["FlintNDE`"]` 端到端检查为 `26/26`。验证覆盖一般有理矩阵、任意次数
+2026-11-03 fresh 结果为 `unittest discover 195/195`（v0.21 引擎接入＋精度自适应
+清扫移植后）；Wolfram `Needs["FlintNDE`"]` 端到端检查为 `26/26`（2026-08-25 口径，
+此后 vendor Wolfram 侧零改动）。验证覆盖一般有理矩阵、任意次数
 多项式加简单极点的内部特化、缺省避开奇点、显式奇点折跃、严格消息语言、计划序列化
 精度、执行期不重规划、浅层目录和 Python 前置路径/写入门禁，并覆盖 fast multipoint、
 严格用户节点、符号最低阶证书门禁、增量扩阶与缓存复用。本目录 Python 侧以独立程序包

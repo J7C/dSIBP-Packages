@@ -12,8 +12,10 @@ Frobenius、shearing 后 Frobenius 或认证的指数广义幂级数，在入射
 
 from __future__ import annotations
 
+import os
 import time
 import warnings
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from collections.abc import Sequence
@@ -37,6 +39,7 @@ from .savepoints import (
 )
 from .singularities import RationalMatrixSystem
 from .systems import AnalyticMatrixSystem, PartialFractionSystem
+from .polynomial_letters import PolynomialLetterSystem
 
 
 def vector_taylor_coefficients(
@@ -78,6 +81,86 @@ def evaluate_vector_series(coefficients: list[acb_mat], delta: acb) -> acb_mat:
     return value
 
 
+_VANDERMONDE_POWER_CACHE: list[tuple[tuple[acb, ...], acb_mat]] = []
+_VANDERMONDE_POWER_CACHE_LIMIT = 8
+_VANDERMONDE_POWER_CACHE_CELLS = 100_000
+
+
+def _vandermonde_power_matrix(order: int, deltas: Sequence[acb]) -> tuple[acb_mat, bool]:
+    """批量求值幂矩阵 ``P``（每行 ``[1, d, d^2, ...]``）的同模式段缓存。
+
+    acb 不可散列，且工作位数下的十进制字符串键在 ulp 以内可碰撞，故按逐元素
+    精确相等做线性检索：局部坐标为精确球时同值命中；带半径的球 ``==`` 恒假
+    即恒 miss，只损失缓存不损失正确性。命中项移到队尾，容量按条目数与元素
+    总数双封顶，防止大点集模式常驻内存。
+    """
+
+    for index in range(len(_VANDERMONDE_POWER_CACHE) - 1, -1, -1):
+        cached_deltas, cached_power = _VANDERMONDE_POWER_CACHE[index]
+        if (
+            len(cached_deltas) == len(deltas)
+            and cached_deltas[0] == deltas[0]
+            and all(a == b for a, b in zip(cached_deltas, deltas))
+        ):
+            _VANDERMONDE_POWER_CACHE.pop(index)
+            _VANDERMONDE_POWER_CACHE.append((cached_deltas, cached_power))
+            return cached_power, True
+    rows = []
+    for delta in deltas:
+        row = [acb(1)]
+        for _ in range(order):
+            row.append(row[-1] * delta)
+        rows.append(row)
+    power = acb_mat(rows)
+    if len(deltas) * (order + 1) <= _VANDERMONDE_POWER_CACHE_CELLS:
+        _VANDERMONDE_POWER_CACHE.append((tuple(deltas), power))
+        while (
+            len(_VANDERMONDE_POWER_CACHE) > _VANDERMONDE_POWER_CACHE_LIMIT
+            or sum(
+                len(entry[0]) * entry[1].ncols() for entry in _VANDERMONDE_POWER_CACHE
+            )
+            > _VANDERMONDE_POWER_CACHE_CELLS
+        ):
+            _VANDERMONDE_POWER_CACHE.pop(0)
+    return power, False
+
+
+def _evaluate_vector_series_vandermonde(
+    coefficients: list[acb_mat], deltas: Sequence[acb]
+) -> tuple[list[acb_mat], str]:
+    """等距/同模式批量点值：幂矩阵一次乘替代逐分量子积树。
+
+    ``P @ C`` 把逐 ``(行, 列)`` 分量的多点求值合并为一次 ``acb_mat`` 乘法，
+    ``P`` 行为局部坐标幂次并按同模式段缓存复用；系数经 ``.table()`` 整表堆
+    叠，避免逐元素派发。输出与既有路径同样做中点化；与逐点 Horner 只差求
+    和重结合的舍入地板，球半径自证。
+    """
+
+    order = len(coefficients) - 1
+    dimension = coefficients[0].nrows()
+    column_count = coefficients[0].ncols()
+    power, cached = _vandermonde_power_matrix(order, deltas)
+    stacked = acb_mat(
+        [
+            [cell for matrix_row in coefficient.table() for cell in matrix_row]
+            for coefficient in coefficients
+        ]
+    )
+    product = power * stacked
+    table = product.table()
+    values = []
+    for index in range(len(deltas)):
+        flat = table[index]
+        value = acb_mat(
+            [
+                [flat[row * column_count + column].mid() for column in range(column_count)]
+                for row in range(dimension)
+            ]
+        )
+        values.append(value)
+    return values, ("vandermonde_cached" if cached else "vandermonde_fresh")
+
+
 def evaluate_vector_series_many(
     coefficients: list[acb_mat],
     deltas: list[acb],
@@ -87,7 +170,9 @@ def evaluate_vector_series_many(
     """批量计算同一 Taylor 向量多项式。
 
     同一输运节点覆盖的局部坐标按分量交给 FLINT ``acb_poly.evaluate``；大桶使用
-    子积树/余数树快速多点求值，小桶使用 Horner，避免树构造固定开销。
+    子积树/余数树快速多点求值，小桶使用 Horner，避免树构造固定开销。开启
+    ``FH_VANDERMONDE``（缺省开）时，大桶改走幂矩阵一次乘：多分量批量点值
+    合并为 ``P @ C``，``P`` 按同模式段缓存；单分量桶与关闭门禁时保持原路径。
     """
 
     if not coefficients:
@@ -103,6 +188,12 @@ def evaluate_vector_series_many(
         for coefficient in coefficients
     ):
         raise ValueError("solution coefficient matrices must have one common shape")
+    if (
+        os.environ.get("FH_VANDERMONDE", "1") == "1"
+        and len(deltas) >= fast_threshold
+        and dimension * column_count >= 2
+    ):
+        return _evaluate_vector_series_vandermonde(coefficients, deltas)
     algorithm = "fast" if len(deltas) >= fast_threshold else "iter"
     values = [acb_mat(dimension, column_count) for _ in deltas]
     for row in range(dimension):
@@ -579,7 +670,7 @@ def _transport_ordinary_segment(
     """
 
     unbounded_polynomial = (
-        isinstance(analytic_system, PartialFractionSystem) and not analytic_system.poles
+        isinstance(analytic_system, (PartialFractionSystem, PolynomialLetterSystem)) and not analytic_system.poles
     )
     nearest = (
         None
@@ -593,11 +684,11 @@ def _transport_ordinary_segment(
             f"{analytic_system.name}: segment {index} leaves its Cauchy disk; refine the path"
         )
     segment_clock = time.perf_counter()
-    if isinstance(analytic_system, PartialFractionSystem):
+    if isinstance(analytic_system, (PartialFractionSystem, PolynomialLetterSystem)):
         solution_coefficients = analytic_system.solution_taylor_coefficients(
             start, order, vector_or_vectors
         )
-        method = f"{method_label}_pole_recurrence"
+        method = f"{method_label}_{analytic_system.recurrence_method}"
         reported_sample_count = None
     else:
         matrix_coefficients = analytic_system.taylor_matrix_coefficients(
@@ -907,6 +998,7 @@ def _resolve_frobenius_boundary_batch(
     numerical_precision_digits: int | None = None,
     column_weights: Sequence[Any] | None = None,
     preparation: dict[str, Any] | None = None,
+    basis_letters: Any = None,
 ) -> tuple[acb_mat, list[dict[str, Any]]]:
     """一次构造局部基，并把多个 Frobenius 边界变成同一匹配点的解列。
 
@@ -916,7 +1008,9 @@ def _resolve_frobenius_boundary_batch(
     ``Y w`` 合成物理向量列，后续普通段只输运该向量（``U(Yw)=(UY)w``）。
     ``preparation`` 是调用方持有的跨链准备缓存：高阶链存入的 exact 局部基
     按前缀性质复用给低阶链（逐位一致，与独立低阶构造等价），不支持前缀
-    视图的构造或数值路线则独立重建。
+    视图的构造或数值路线则独立重建；``basis_letters`` 提供与 ``fast_system``
+    同源的已认证 letter 系统且走 exact 路线时，局部基改经 ``polynomial_letters``
+    委托构造（数值路线不受该参数影响，始终用完整有理系统）。
     """
 
     start = getattr(path, "start_classification", None)
@@ -938,20 +1032,25 @@ def _resolve_frobenius_boundary_batch(
             input_precision_digits=numerical_precision_digits,
         )
     else:
+        basis_system = working_system
+        if basis_letters is not None and os.environ.get(
+            "FH_BOUNDARY_LETTERS_BASIS", "1"
+        ) == "1":
+            basis_system = replace(working_system, polynomial_letters=basis_letters)
         basis = None
         cached = preparation.get("local_basis") if preparation is not None else None
-        if cached is not None and cached[1] >= order:
+        if cached is not None and cached[1] >= order and cached[2] is basis_letters:
             basis = cached[0] if cached[1] == order else cached[0].prefix_view(order)
             if basis is None:
                 basis = build_local_solution_basis(
-                    working_system, record.location_exact, order, known_roots=known_roots
+                    basis_system, record.location_exact, order, known_roots=known_roots
                 )
         else:
             basis = build_local_solution_basis(
-                working_system, record.location_exact, order, known_roots=known_roots
+                basis_system, record.location_exact, order, known_roots=known_roots
             )
             if preparation is not None:
-                preparation["local_basis"] = (basis, order)
+                preparation["local_basis"] = (basis, order, basis_letters)
     local_point = path[0] - record.location
     evaluated_basis = basis.evaluate(local_point)
     vectors = acb_mat(system.dimension, len(boundaries))
@@ -1005,7 +1104,8 @@ def _transport_frobenius_boundary_batch(
 
     ``collect_patches=True`` 时额外返回逐段解系数补丁，供嵌入式截断认证的
     前缀求值复用。``fast_system`` 提供已认证极点的 letter 部分分式系统时，
-    普通段直接走极点递推；局部基构造仍使用精确有理系统。``numerical_roots``
+    普通段直接走极点递推；exact 路线开 ``FH_BOUNDARY_LETTERS_BASIS``
+    （缺省开）时，局部基同样经该 letter 系统委托构造。``numerical_roots``
     提供小数化证书谱时，起点局部基走数值 Frobenius 路线。``column_weights``
     提供物理权重时，匹配点先合成单个加权向量列，普通段只输运该列。
     ``preparation`` 是调用方持有的跨链准备缓存（奇点清单、解析系统、exact
@@ -1061,6 +1161,7 @@ def _transport_frobenius_boundary_batch(
         numerical_precision_digits,
         column_weights,
         preparation,
+        basis_letters=fast_system,
     )
     column_count = 1 if column_weights is not None else len(boundaries)
     snapshots = [acb_mat(vectors)]

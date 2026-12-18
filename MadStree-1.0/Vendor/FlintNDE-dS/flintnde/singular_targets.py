@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from flint import acb, acb_mat, arb
 
-from .core import precision_scaled_tolerance, retained_serialization_digits
-from .local_solutions import build_local_solution_basis
+from .core import precision_scaled_tolerance, retained_serialization_digits, vector_norm_inf
+from .exact_gaussian import GaussianRational, gaussian_rational
+from .frobenius import build_exact_power_log_series
+from .fuchsian import attempt_fuchsian_reduction
+from .local_solutions import LocalSolutionBasis, build_local_solution_basis
 from .singularities import RationalMatrixSystem
 
 
@@ -20,6 +23,79 @@ class SingularTargetResult:
     component_classifications: tuple[str, ...]
     classification: str
     report: dict[str, Any]
+    terms: _Terms = field(repr=False, compare=False)
+    match_log: acb = field(repr=False, compare=False)
+    match_norm: arb = field(repr=False, compare=False)
+    tolerance: arb = field(repr=False, compare=False)
+
+    def resolve_cancellations(self, reference: SingularTargetResult) -> tuple[SingularTargetResult, SingularTargetResult]:
+        """仅对同一匹配点、同一分支的两阶发散项作数值判零，不改变输运向量。"""
+        scale = reference.match_norm
+        if (reference.report["localBasisOrder"] <= self.report["localBasisOrder"]
+                or self.report["target"] != reference.report["target"]
+                or not self.match_log.overlaps(reference.match_log)
+                or not scale.is_finite() or not scale > 0):
+            return self, reference
+        threshold = self.tolerance ** (arb(9) / 10)
+        zeros = []
+        for key, column in self.terms.items():
+            power, degree = key
+            if power.real >= 0 and not degree:
+                continue
+            weight = abs((power.to_acb() * self.match_log).exp() * self.match_log ** degree)
+            if not weight.is_finite() or not weight > 0:
+                continue
+            other = reference.terms.get(key)
+            if other is None:
+                continue
+            for row in range(column.nrows()):
+                a, b = abs(column[row, 0]), abs(other[row, 0])
+                if not (a.is_finite() and b.is_finite() and a > 0 and 10 * b <= a):
+                    continue
+                contribution = a * weight / scale
+                if contribution <= threshold:
+                    zeros.append((key, row, contribution.upper().str(10), (b / a).upper().str(10)))
+        if not zeros:
+            return self, reference
+
+        def filtered(result):
+            terms = {key: acb_mat(column) for key, column in result.terms.items()}
+            evidence = []
+            for key, row, contribution, ratio in zeros:
+                if key in terms:
+                    terms[key][row, 0] = 0
+                evidence.append([row, str(key[0]), key[1], contribution, ratio])
+            report = {**result.report, "refinementZeroTerms": evidence,
+                      "relativeContributionThreshold": threshold.str(10)}
+            return _classify(terms, len(result.values), result.tolerance, result.match_log,
+                             result.match_norm, report)
+
+        return filtered(self), filtered(reference)
+
+    def checked_against(self, reference: SingularTargetResult) -> SingularTargetResult:
+        """两阶之差已覆盖发散项本身时，不能由截断残差断言发散。"""
+        unstable = set()
+        for key in self.terms.keys() | reference.terms.keys():
+            if key[0].is_zero and key[1] == 0:
+                continue
+            for row, value in enumerate(self.values):
+                if value not in ("Infinity", "Oscillatory"):
+                    continue
+                a = self.terms[key][row, 0] if key in self.terms else acb(0)
+                b = reference.terms[key][row, 0] if key in reference.terms else acb(0)
+                if a.contains(0) and b.contains(0):
+                    continue
+                if not abs(a - b) < abs(b):
+                    unstable.add(row)
+        if not unstable:
+            return self
+        classes = tuple("indeterminate" if i in unstable else c
+                        for i, c in enumerate(self.component_classifications))
+        values = tuple("Indeterminate" if i in unstable else v for i, v in enumerate(self.values))
+        report = {**self.report, "classification": "indeterminate",
+                  "componentClassifications": list(classes), "unstableCoefficientRows": sorted(unstable)}
+        return replace(self, values=values, component_classifications=classes,
+                       classification="indeterminate", report=report)
 
 
 @dataclass(frozen=True)
@@ -99,29 +175,91 @@ def plan_singular_target_match(
     )
 
 
-def _component_classification(magnitudes: list[float], target_relative_error: float) -> str:
-    """用局部幂对数解的缩小序列区分有限、pole 和 log 发散。"""
-
-    if not magnitudes or max(magnitudes) == 0.0:
-        return "removable_singularity"
-    tail = magnitudes[-3:]
-    finite_scale = max(1.0, max(tail))
-    tail_spread = max(tail) - min(tail)
-    if tail_spread / finite_scale <= max(target_relative_error, 1.0e-12) * 10:
-        return "removable_singularity"
-    first = max(magnitudes[0], 1.0e-300)
-    last = max(magnitudes[-1], 1.0e-300)
-    growth = last / first
-    if growth > 1.0e4:
-        # 幂次 pole 的增长随 1/|z|^p 明显快于零阶 log。
-        return "true_pole"
-    return "log_divergent_singularity"
+_Terms = dict[tuple[GaussianRational, int], acb_mat]
 
 
-def classify_singular_sample_vectors(
+def _matched_terms(system: RationalMatrixSystem, basis: LocalSolutionBasis,
+                   constants: acb_mat, order: int) -> _Terms:
+    """只展开到原基中最后一个实部非正的幂，保留共振与 Jordan 的所有 log 项。"""
+    if basis.method not in ("regular_singular_power_log", "fuchsian_reduced_power_log"):
+        raise ValueError("singular limit requires a power-log basis in the original variables")
+    center = gaussian_rational(basis.manifest["center_exact"])
+    if basis.method == "regular_singular_power_log":
+        gauges = {0: None}
+    else:
+        reduction = attempt_fuchsian_reduction(system, center)
+        system = reduction.transformed_system
+        gauges = reduction.transformation.laurent_coefficients_exact()
+    manifest = basis.manifest["frobenius"]
+    minimum = min(gaussian_rational(r).real for r in manifest["roots_exact"]) + min(gauges)
+    if minimum > 0:
+        return {}
+    required = int((-minimum).floor())
+    if required > order:
+        raise ValueError(f"singular limit requires at least order {required} in the original basis")
+    depth = max(1, required)
+    local = system.regular_singular_system_at(center, depth, allow_ordinary=True)
+    series = build_exact_power_log_series(local, manifest, depth)
+    terms: _Terms = {}
+    for col, (root, degrees) in enumerate(zip(series.roots, series.coefficients, strict=True)):
+        for n, logs in enumerate(degrees):
+            for shift, matrix in gauges.items():
+                power = root + n + shift
+                if power.real > 0:
+                    continue
+                for k, vector in enumerate(logs):
+                    coefficient = vector if matrix is None else matrix * vector
+                    if coefficient.is_zero:
+                        continue
+                    key = power, k
+                    if key not in terms:
+                        terms[key] = acb_mat(system.dimension, 1)
+                    terms[key] += coefficient.to_acb() * constants[col, 0]
+    return terms
+
+
+def jump_limit_terms(exponents: list[acb], series: list[list[acb_mat]],
+                     constants: acb_mat, gate: arb) -> _Terms:
+    """数值折跃只接受无 log 的已分离谱；临界幂不能按近似相等合并。"""
+    terms: _Terms = {}
+    for col, (root, coefficients) in enumerate(zip(exponents, series, strict=True)):
+        if not root.real + len(coefficients) > 0:
+            raise ValueError("insufficient singularity-jump order for the limit")
+        for n, coefficient in enumerate(coefficients):
+            shifted = root + n
+            if not shifted.real.is_zero() and not abs(shifted.real) > gate:
+                raise ValueError("uncertain real part of a singular exponent; use the exact route")
+            if shifted.real > 0:
+                break
+            if not shifted.imag.is_zero() and not abs(shifted.imag) > gate:
+                raise ValueError("uncertain imaginary part of a singular exponent; use the exact route")
+            key = GaussianRational(shifted.real.mid().fmpq(), shifted.imag.mid().fmpq()), 0
+            if key not in terms:
+                terms[key] = acb_mat(constants.nrows(), 1)
+            terms[key] += coefficient * constants[col, 0]
+    return terms
+
+
+def singular_value_difference(primary, reference) -> arb | None:
+    """非有限值没有相对误差；区间重叠时取逐分量上界而不是按中点排序。"""
+    difference = arb(0)
+    for left, right in zip(primary, reference, strict=True):
+        if isinstance(left, str) or isinstance(right, str):
+            return None
+        if not left.is_finite() or not right.is_finite():
+            return None
+        delta = abs(left - right) / arb(1).max(abs(right))
+        difference = difference.max(delta.upper())
+    return difference
+
+
+def classify_singular_terms(
+    terms: _Terms,
     vectors: list[acb_mat],
     *,
     target_point: Any,
+    match_log: acb,
+    match_vector: acb_mat,
     local_basis_method: str,
     local_basis_order: int,
     sample_exponents: tuple[int, ...],
@@ -129,55 +267,69 @@ def classify_singular_sample_vectors(
     sample_scale: arb | None = None,
     convergence_radius: arb | None = None,
 ) -> SingularTargetResult:
-    """把同一局部解沿趋近奇点的样本序列转换为用户可见分类。
-
-    本函数不负责构造或匹配局部基；普通奇点目标和路径奇点 bucket 共用它，
-    从而保证有限值、幂次 pole 与零阶 log 发散使用同一判据和输出 schema。
-    """
+    """在合并同幂同 log 项后逐分量取极限；样本只用于诊断。"""
 
     if not vectors:
         raise ValueError("singular target classification needs at least one sample vector")
     dimension = vectors[0].nrows()
     if any(vector.nrows() != dimension or vector.ncols() != 1 for vector in vectors):
         raise ValueError("singular target sample vectors must share one column-vector shape")
-    tolerance = float(target_relative_error)
+    tolerance = arb(target_relative_error)
+    if not tolerance.is_finite() or not tolerance > 0:
+        raise ValueError("target_relative_error must be finite and positive")
+    report = {
+        "target": str(target_point),
+        "limitMethod": "matched_power_log_coefficients",
+        "sampleExponents": list(sample_exponents),
+        "sampleScale": None if sample_scale is None else sample_scale.str(retained_serialization_digits()),
+        "convergenceRadius": None if convergence_radius is None else convergence_radius.str(retained_serialization_digits()),
+        "sampleMagnitudes": [[float(abs(v[i, 0]).mid()) for v in vectors] for i in range(dimension)],
+        "localBasisMethod": local_basis_method,
+        "localBasisOrder": local_basis_order,
+        "targetRelativeError": str(target_relative_error),
+    }
+    return _classify(terms, dimension, tolerance, match_log, vector_norm_inf(match_vector), report)
+
+
+def _classify(terms, dimension, tolerance, match_log, match_norm, report):
+    """相消前后按剩余全部项重新分类，保留同一行的其它发散项。"""
     component_classes: list[str] = []
     values: list[acb | str] = []
-    magnitude_rows: list[list[float]] = []
+    numerical_zeros = []
+    constant = terms.get((GaussianRational(), 0), acb_mat(dimension, 1))
+    priority = ("removable_singularity", "oscillatory", "log_divergent_singularity",
+                "true_pole", "indeterminate")
     for row in range(dimension):
-        magnitudes = [float(abs(vector[row, 0]).mid()) for vector in vectors]
-        classification = _component_classification(magnitudes, tolerance)
-        component_classes.append(classification)
-        magnitude_rows.append(magnitudes)
-        values.append(
-            "Infinity"
-            if classification != "removable_singularity"
-            else vectors[-1][row, 0]
-        )
-    if "true_pole" in component_classes:
-        overall = "true_pole"
-    elif "log_divergent_singularity" in component_classes:
-        overall = "log_divergent_singularity"
-    else:
-        overall = "removable_singularity"
+        limit = constant[row, 0]
+        rank = 0 if limit.is_finite() else 4
+        for (power, log_degree), column in terms.items():
+            if power.is_zero and not log_degree:
+                continue
+            value = column[row, 0]
+            if value.is_zero():
+                continue
+            if not value.is_finite():
+                rank = 4
+            elif value.contains(0):
+                # 含零小球是数值相消证据，不是符号恒等式；宽球不得认证。
+                if abs(value).upper() < tolerance * arb(1).max(abs(limit)):
+                    numerical_zeros.append([row, str(power), log_degree, abs(value).upper().str(8)])
+                else:
+                    rank = 4
+            elif power.real < 0:
+                rank = max(rank, 3)
+            elif log_degree:
+                rank = max(rank, 2)
+            else:
+                rank = max(rank, 1)
+        component_classes.append(priority[rank])
+        values.append((limit, "Oscillatory", "Infinity", "Infinity", "Indeterminate")[rank])
+    overall = max(component_classes, key=priority.index)
     return SingularTargetResult(
-        tuple(values),
-        tuple(component_classes),
-        overall,
-        {
-            "target": str(target_point),
-            "classification": overall,
-            "componentClassifications": component_classes,
-            "sampleExponents": list(sample_exponents),
-            "sampleScale": None if sample_scale is None else sample_scale.str(retained_serialization_digits()),
-            "convergenceRadius": (
-                None if convergence_radius is None else convergence_radius.str(retained_serialization_digits())
-            ),
-            "sampleMagnitudes": magnitude_rows,
-            "localBasisMethod": local_basis_method,
-            "localBasisOrder": local_basis_order,
-            "targetRelativeError": str(target_relative_error),
-        },
+        tuple(values), tuple(component_classes), overall,
+        {**report, "classification": overall, "componentClassifications": component_classes,
+         "numericalZeroTerms": numerical_zeros, "finiteLimit": all(not isinstance(v, str) for v in values)},
+        terms, match_log, match_norm, tolerance,
     )
 
 
@@ -193,9 +345,7 @@ def evaluate_singular_target(
 ) -> SingularTargetResult:
     """在 exact 有限奇点处沿局部幂对数解求值，不把 pole 当普通数值点。
 
-    `initial_point` 必须是同一局部支上的普通点。有限分量返回最后一个局部样本的
-    Acb 近似；真实 pole 或零阶 log 发散分量返回文本 ``Infinity``。该函数只依赖
-    已认证 local basis，不调用数值积分或绕行路径。
+    同一局部支上的普通点确定匹配常数；有限分量取零次无 log 项，采样不参与判定。
     """
 
     if initial_vector.ncols() != 1 or initial_vector.nrows() != system.dimension:
@@ -230,9 +380,12 @@ def evaluate_singular_target(
         for exponent in sample_exponents
     ]
     vectors = [basis.evaluate(local) * constants for local in samples]
-    return classify_singular_sample_vectors(
+    return classify_singular_terms(
+        _matched_terms(system, basis, constants, order),
         vectors,
         target_point=target_point,
+        match_log=(start - pole).log(),
+        match_vector=initial_vector,
         local_basis_method=basis.method,
         local_basis_order=order,
         sample_exponents=sample_exponents,

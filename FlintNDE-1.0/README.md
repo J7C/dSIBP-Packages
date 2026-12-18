@@ -131,6 +131,17 @@ segment; supply `detour_points` to route around it yourself. Only an explicit
 bridge, and it requires you to accept the multivalued branch implied by the equivalent detour
 class. A non-collinear turn at a singularity does not uniquely specify a branch and fails closed.
 
+At a regular singular target, `evaluate_singular_target` combines matched powers and log terms
+in the original basis. A finite limit is the log-free constant term, not the last sample.
+Growth, pure oscillation and unresolved limits return `Infinity`, `Oscillatory` and
+`Indeterminate` as text. Nonfinite results have no numerical relative difference (`None` in
+Python, `null` in JSON) and cannot satisfy an accuracy target. Narrow balls containing zero
+are reported as numerical cancellation evidence, not as proof of exact cancellation.
+In two-order refinement, a divergent term is also treated as numerical zero if its primary
+contribution at the match point, relative to the reference vector infinity norm, is at most
+the target tolerance raised to 0.9 and its coefficient magnitude drops at least tenfold.
+The finite limit and the transport path must still meet the requested accuracy.
+
 Call `build_adaptive_path_plan` before committing to a run: it executes the same local scheduler
 on the start, the target and every interior singularity and returns `continuation_ready` with the
 classification, the certified method and the rejection reason for each singularity. When it says

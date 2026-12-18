@@ -12,9 +12,13 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
-from flint import acb, acb_mat, acb_poly, arb
+from flint import acb, acb_mat, acb_poly
 
-from .core import precision_scaled_tolerance, retained_serialization_digits
+from .core import (
+    current_working_digits,
+    precision_scaled_tolerance,
+    retained_serialization_digits,
+)
 from .exact_gaussian import (
     GaussianMatrix,
     GaussianPolynomial,
@@ -430,6 +434,7 @@ class RationalMatrixSystem:
     variable_name: str = "s"
     name: str = "rational-matrix-system"
     block_partition: tuple[tuple[int, int], ...] = ()
+    polynomial_letters: Any = None
 
     def __post_init__(self) -> None:
         """统一转换所有矩阵元，并要求矩阵非空且为方阵。"""
@@ -448,6 +453,9 @@ class RationalMatrixSystem:
                 expected += count
             if expected != len(rows):
                 raise ValueError("block partition dimension mismatch")
+        # 奇点清单在预检/输运/每条链上被反复请求；同容差同精度的结果
+        # 缓存在实例上（根隔离球随工作精度变化，故键含工作位数）。
+        object.__setattr__(self, "_inventory_cache", {})
 
     @property
     def dimension(self) -> int:
@@ -533,12 +541,25 @@ class RationalMatrixSystem:
         )
 
     def singularity_inventory(self, *, root_tolerance: float | None = None) -> SingularityInventory:
-        """逐元约分、square-free 分解分母、隔离根并分类无穷远。"""
+        """逐元约分、square-free 分解分母、隔离根并分类无穷远。
+
+        同一 (容差, 工作位数) 的重复请求直接返回缓存清单；显式传入不同
+        容差或改变工作精度后重新计算，行为与逐次重算一致。
+        """
 
         if root_tolerance is None:
             root_tolerance = precision_scaled_tolerance(30)
         if root_tolerance <= 0:
             raise ValueError("root_tolerance must be positive")
+        key = (root_tolerance, current_working_digits())
+        cached = self._inventory_cache.get(key)
+        if cached is not None:
+            return cached
+        inventory = self._singularity_inventory_uncached(root_tolerance)
+        self._inventory_cache[key] = inventory
+        return inventory
+
+    def _singularity_inventory_uncached(self, root_tolerance: float) -> SingularityInventory:
         factors: dict[
             tuple[str, ...], dict[str, Any]
         ] = {}
@@ -853,6 +874,21 @@ class RationalMatrixSystem:
         if series_order <= 0:
             raise ValueError("series_order must be positive")
         center = _exact_scalar(point, "singular point")
+        if self.polynomial_letters is not None:
+            # letter 快速路径只构造 residue 与 letter 项，不随 series_order
+            # 变化；共享同一局部系统对象，谱/manifest 缓存才能跨阶命中。
+            letters_cache = getattr(self, "_letters_regular_cache", None)
+            if letters_cache is None:
+                letters_cache = {}
+                object.__setattr__(self, "_letters_regular_cache", letters_cache)
+            letters_key = (str(center), bool(allow_ordinary))
+            local_system = letters_cache.get(letters_key)
+            if local_system is None:
+                local_system = self.polynomial_letters.regular_singular_system_at(
+                    center, series_order, allow_ordinary
+                )
+                letters_cache[letters_key] = local_system
+            return local_system
         zero = GaussianRational()
         residue_records = [[zero for _ in range(self.dimension)] for _ in range(self.dimension)]
         regular_records = [

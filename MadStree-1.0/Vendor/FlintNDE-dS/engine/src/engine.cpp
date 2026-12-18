@@ -18,8 +18,10 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <map>
 #include <set>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -1310,6 +1312,322 @@ fjson::Value run_batch(const std::string& raw, const EngineOptions& options) {
     metadata.fields["residuesRequested"] = jstr(residue_mode_text(options.residue_mode));
     metadata.fields["wallSeconds"] = jnum(wall_seconds);
     result.fields["flintndeEngine"] = metadata;
+    return result;
+}
+
+// ---------- 顶点 affine 本征车道批量递推（letter_finite_history 测试树 A/B 扩展） ----------
+
+namespace {
+
+// 把 N×M 的 {real,imag} 字符串矩阵解析为 AcbMat；行列数必须精确匹配。
+std::unique_ptr<AcbMat> parse_acb_pair_matrix(
+    const fjson::Value& rows, long expect_rows, long expect_cols, const char* label) {
+    if (!rows.is_array() || static_cast<long>(rows.items.size()) != expect_rows) {
+        throw std::runtime_error(std::string(label) + " must have exactly " +
+                                 std::to_string(expect_rows) + " rows");
+    }
+    std::unique_ptr<AcbMat> result(new AcbMat(expect_rows, expect_cols));
+    for (long row = 0; row < expect_rows; ++row) {
+        const fjson::Value& columns = rows.items[static_cast<size_t>(row)];
+        if (!columns.is_array() || static_cast<long>(columns.items.size()) != expect_cols) {
+            throw std::runtime_error(std::string(label) + " row " + std::to_string(row) +
+                                     " must have exactly " + std::to_string(expect_cols) +
+                                     " entries");
+        }
+        for (long column = 0; column < expect_cols; ++column) {
+            parse_scalar_pair(
+                columns.items[static_cast<size_t>(column)],
+                result->at(row, column), (std::string(label) + "[]").c_str());
+        }
+    }
+    return result;
+}
+
+// 顶点 affine 本征递推的静态项：本征基下的标量括号与已变换源矩阵。
+struct AffineTerm {
+    long offset = 0;
+    long size = 0;
+    std::unique_ptr<Acb> p0;
+    std::unique_ptr<Acb> p1;
+    std::vector<std::unique_ptr<Acb>> diagonal;
+    std::unique_ptr<AcbMat> b_prime;
+};
+
+// 单任务递推内核：逐步镜像 Python VertexAffineSystem._solution_taylor_coefficients_eigen
+// 的运算序列（action=diag(p1/g)·b'、update=action·c̃−state·p1²、state=diag((1/p1)/g)·update、
+// c̃=−Σ blocks/(n+1)、物理系数=V⁻¹·c̃），括号含零球即 fail-closed。
+std::vector<std::unique_ptr<AcbMat>> vertex_affine_kernel(
+    const std::vector<AffineTerm>& terms, const AcbMat& global_v,
+    const AcbMat& global_v_inverse, const acb_t center, long order,
+    const AcbMat& initial, size_t task_index) {
+    const long dimension = global_v.nrows();
+    const long columns = initial.ncols();
+    struct Prepared {
+        long offset;
+        long size;
+        std::unique_ptr<AcbMat> action;       // diag(p1/g)·b'
+        std::unique_ptr<AcbMat> state;        // 辅助态 ŵ
+        std::unique_ptr<AcbMat> scaled_inverse;  // diag((1/p1)/g)
+        std::unique_ptr<Acb> p1_squared;
+    };
+    std::vector<Prepared> prepared;
+    prepared.reserve(terms.size());
+    Acb p1_inverse;
+    for (const AffineTerm& term : terms) {
+        acb_inv(p1_inverse.value, term.p1->value, prec());
+        Prepared item;
+        item.offset = term.offset;
+        item.size = term.size;
+        item.p1_squared.reset(new Acb());
+        acb_mul(item.p1_squared->value, term.p1->value, term.p1->value, prec());
+        std::vector<std::unique_ptr<Acb>> action_scale(static_cast<size_t>(term.size));
+        std::vector<std::unique_ptr<Acb>> inverse_scale(static_cast<size_t>(term.size));
+        for (long index = 0; index < term.size; ++index) {
+            Acb value;
+            acb_mul(value.value, term.p1->value, center, prec());
+            acb_add(value.value, term.p0->value, value.value, prec());
+            acb_sub(value.value, value.value,
+                    term.diagonal[static_cast<size_t>(index)]->value, prec());
+            if (acb_contains_zero(value.value)) {
+                throw std::runtime_error(
+                    "vertex affine eigen bracket is singular at task=" +
+                    std::to_string(task_index));
+            }
+            action_scale[static_cast<size_t>(index)].reset(new Acb());
+            acb_div(action_scale[static_cast<size_t>(index)]->value,
+                    term.p1->value, value.value, prec());
+            inverse_scale[static_cast<size_t>(index)].reset(new Acb());
+            acb_div(inverse_scale[static_cast<size_t>(index)]->value,
+                    p1_inverse.value, value.value, prec());
+        }
+        // 对角矩阵物化后与 b' 做一次 acb_mat_mul，与 Python _diagonal(...)*b' 相同。
+        AcbMat action_diagonal(term.size, term.size);
+        AcbMat inverse_diagonal(term.size, term.size);
+        for (long index = 0; index < term.size; ++index) {
+            acb_set(action_diagonal.at(index, index),
+                    action_scale[static_cast<size_t>(index)]->value);
+            acb_set(inverse_diagonal.at(index, index),
+                    inverse_scale[static_cast<size_t>(index)]->value);
+        }
+        item.action.reset(new AcbMat(term.size, dimension));
+        acb_mat_mul(item.action->matrix, action_diagonal.matrix, term.b_prime->matrix, prec());
+        item.scaled_inverse.reset(new AcbMat(term.size, term.size));
+        acb_mat_set(item.scaled_inverse->matrix, inverse_diagonal.matrix);
+        item.state.reset(new AcbMat(term.size, columns));
+        prepared.push_back(std::move(item));
+    }
+    std::vector<std::unique_ptr<AcbMat>> coefficients;
+    coefficients.reserve(static_cast<size_t>(order + 1));
+    coefficients.push_back(std::unique_ptr<AcbMat>(new AcbMat(initial.matrix)));
+    AcbMat current_eigen(dimension, columns);
+    acb_mat_mul(current_eigen.matrix, global_v.matrix, initial.matrix, prec());
+    // 同 sector 的多个 component 依次把 update 累加进同一行块（镜像 blocks 字典）。
+    std::map<std::pair<long, long>, long> block_index;
+    std::vector<std::unique_ptr<AcbMat>> block_rows;
+    for (long degree = 0; degree < order; ++degree) {
+        block_index.clear();
+        block_rows.clear();
+        AcbMat assembled(dimension, columns);
+        for (const Prepared& item : prepared) {
+            const long size = item.size;
+            AcbMat action_current(size, columns);
+            acb_mat_mul(action_current.matrix, item.action->matrix, current_eigen.matrix, prec());
+            AcbMat state_scaled(size, columns);
+            for (long row = 0; row < size; ++row) {
+                for (long column = 0; column < columns; ++column) {
+                    acb_mul(state_scaled.at(row, column),
+                            item.state->at(row, column), item.p1_squared->value, prec());
+                }
+            }
+            AcbMat update(size, columns);
+            for (long row = 0; row < size; ++row) {
+                for (long column = 0; column < columns; ++column) {
+                    acb_sub(update.at(row, column), action_current.at(row, column),
+                            state_scaled.at(row, column), prec());
+                }
+            }
+            acb_mat_mul(item.state->matrix, item.scaled_inverse->matrix, update.matrix, prec());
+            const std::pair<long, long> key(item.offset, size);
+            auto found = block_index.find(key);
+            if (found == block_index.end()) {
+                block_index[key] = static_cast<long>(block_rows.size());
+                block_rows.push_back(std::unique_ptr<AcbMat>(new AcbMat(update.matrix)));
+            } else {
+                AcbMat& accumulated = *block_rows[static_cast<size_t>(found->second)];
+                acb_mat_add(accumulated.matrix, accumulated.matrix, update.matrix, prec());
+            }
+        }
+        for (const auto& entry : block_index) {
+            const AcbMat& block = *block_rows[static_cast<size_t>(entry.second)];
+            for (long row = 0; row < entry.first.second; ++row) {
+                for (long column = 0; column < columns; ++column) {
+                    acb_set(assembled.at(entry.first.first + row, column),
+                            block.at(row, column));
+                }
+            }
+        }
+        Acb divisor;
+        acb_set_si(divisor.value, -(degree + 1));
+        for (long row = 0; row < dimension; ++row) {
+            for (long column = 0; column < columns; ++column) {
+                acb_div(current_eigen.at(row, column), assembled.at(row, column),
+                        divisor.value, prec());
+            }
+        }
+        std::unique_ptr<AcbMat> physical(new AcbMat(dimension, columns));
+        acb_mat_mul(physical->matrix, global_v_inverse.matrix, current_eigen.matrix, prec());
+        coefficients.push_back(std::move(physical));
+    }
+    return coefficients;
+}
+
+}  // namespace
+
+fjson::Value run_vertex_affine(const fjson::Value& request) {
+    // 顶点 affine 本征车道 A/B 请求：静态项（V/V⁻¹、terms）只解析一次，
+    // tasks 逐个独立递推；任何结构缺失、尺寸不符或奇异括号都 fail-closed。
+    require_exact_keys(
+        request,
+        {"schema", "masterDigest", "dimension", "workingPrecisionDigits", "globalV",
+         "globalVInverse", "terms", "tasks"},
+        "request");
+    if (request.at("schema").text != "flintnde_engine_vertex_affine_v1") {
+        throw std::runtime_error("unsupported vertex affine schema");
+    }
+    const long dimension = request.at("dimension").as_integer("dimension");
+    if (dimension < 1) throw std::runtime_error("dimension must be positive");
+    const long digits = request.at("workingPrecisionDigits").as_integer("digits");
+    if (digits < 20) throw std::runtime_error("workingPrecisionDigits must be >= 20");
+    set_thread_prec(working_bits(digits));
+
+    const Clock::time_point parse_start = Clock::now();
+    std::unique_ptr<AcbMat> global_v =
+        parse_acb_pair_matrix(request.at("globalV"), dimension, dimension, "globalV");
+    std::unique_ptr<AcbMat> global_v_inverse =
+        parse_acb_pair_matrix(request.at("globalVInverse"), dimension, dimension, "globalVInverse");
+    const fjson::Value& terms_value = request.at("terms");
+    if (!terms_value.is_array() || terms_value.items.empty()) {
+        throw std::runtime_error("terms must be a nonempty list");
+    }
+    std::vector<AffineTerm> terms;
+    terms.reserve(terms_value.items.size());
+    for (size_t index = 0; index < terms_value.items.size(); ++index) {
+        const fjson::Value& record = terms_value.items[index];
+        require_exact_keys(
+            record, {"offset", "size", "p0", "p1", "diagonal", "bPrime"}, "terms[]");
+        AffineTerm term;
+        term.offset = record.at("offset").as_integer("terms[].offset");
+        term.size = record.at("size").as_integer("terms[].size");
+        if (term.size < 1 || term.offset < 0 || term.offset + term.size > dimension) {
+            throw std::runtime_error("terms[] block out of range");
+        }
+        term.p0.reset(new Acb());
+        term.p1.reset(new Acb());
+        parse_scalar_pair(record.at("p0"), term.p0->value, "terms[].p0");
+        parse_scalar_pair(record.at("p1"), term.p1->value, "terms[].p1");
+        const fjson::Value& diagonal = record.at("diagonal");
+        if (!diagonal.is_array() || static_cast<long>(diagonal.items.size()) != term.size) {
+            throw std::runtime_error("terms[].diagonal length mismatch");
+        }
+        term.diagonal.resize(static_cast<size_t>(term.size));
+        for (long entry = 0; entry < term.size; ++entry) {
+            term.diagonal[static_cast<size_t>(entry)].reset(new Acb());
+            parse_scalar_pair(
+                diagonal.items[static_cast<size_t>(entry)],
+                term.diagonal[static_cast<size_t>(entry)]->value, "terms[].diagonal[]");
+        }
+        term.b_prime = parse_acb_pair_matrix(
+            record.at("bPrime"), term.size, dimension, "terms[].bPrime");
+        terms.push_back(std::move(term));
+    }
+    const fjson::Value& tasks_value = request.at("tasks");
+    if (!tasks_value.is_array() || tasks_value.items.empty()) {
+        throw std::runtime_error("tasks must be a nonempty list");
+    }
+    double parse_seconds = elapsed_seconds(parse_start, Clock::now());
+
+    const long output_digits = digits + 12;
+    fjson::Value tasks_out = jarr();
+    double kernel_total = 0.0;
+    double output_total = 0.0;
+    for (size_t index = 0; index < tasks_value.items.size(); ++index) {
+        const fjson::Value& record = tasks_value.items[index];
+        require_exact_keys(record, {"center", "order", "initial"}, "tasks[]");
+        Acb center;
+        parse_scalar_pair(record.at("center"), center.value, "tasks[].center");
+        const long order = record.at("order").as_integer("tasks[].order");
+        if (order < 1) throw std::runtime_error("tasks[].order must be positive");
+        const fjson::Value& initial_value = record.at("initial");
+        if (!initial_value.is_array() ||
+            static_cast<long>(initial_value.items.size()) != dimension) {
+            throw std::runtime_error("tasks[].initial row count mismatch");
+        }
+        const long columns = static_cast<long>(
+            initial_value.items.empty() ? 0 : initial_value.items[0].items.size());
+        if (columns < 1) throw std::runtime_error("tasks[].initial must have columns");
+        std::unique_ptr<AcbMat> initial =
+            parse_acb_pair_matrix(initial_value, dimension, columns, "tasks[].initial");
+
+        const Clock::time_point kernel_start = Clock::now();
+        std::vector<std::unique_ptr<AcbMat>> coefficients =
+            vertex_affine_kernel(terms, *global_v, *global_v_inverse, center.value, order,
+                                 *initial, index);
+        const double kernel_seconds = elapsed_seconds(kernel_start, Clock::now());
+        kernel_total += kernel_seconds;
+
+        const Clock::time_point output_start = Clock::now();
+        fjson::Value task_out = jobj();
+        task_out.fields["order"] = jnum(static_cast<double>(order));
+        task_out.fields["columns"] = jnum(static_cast<double>(columns));
+        task_out.fields["kernelSeconds"] = jnum(kernel_seconds);
+        double max_relative_radius = 0.0;
+        fjson::Value coefficients_out = jarr();
+        for (auto& matrix : coefficients) {
+            fjson::Value rows_out = jarr();
+            for (long row = 0; row < matrix->nrows(); ++row) {
+                fjson::Value row_out = jarr();
+                for (long column = 0; column < matrix->ncols(); ++column) {
+                    acb_ptr entry = matrix->at(row, column);
+                    // 球半径健全性指标：取实/虚部半径上界的较大者做相对量级检查。
+                    Arb radius_re;
+                    Arb radius_im;
+                    arb_get_rad_arb(radius_re.value, acb_realref(entry));
+                    arb_get_rad_arb(radius_im.value, acb_imagref(entry));
+                    const double magnitude = std::max(
+                        1.0, std::max(std::abs(arb_mid_double(acb_realref(entry))),
+                                      std::abs(arb_mid_double(acb_imagref(entry)))));
+                    max_relative_radius = std::max(
+                        max_relative_radius,
+                        std::max(arb_mid_double(radius_re.value),
+                                 arb_mid_double(radius_im.value)) /
+                            magnitude);
+                    fjson::Value scalar = jobj();
+                    scalar.fields["real"] =
+                        jstr(arb_midpoint_string(acb_realref(entry), output_digits));
+                    scalar.fields["imag"] =
+                        jstr(arb_midpoint_string(acb_imagref(entry), output_digits));
+                    row_out.items.push_back(scalar);
+                }
+                rows_out.items.push_back(row_out);
+            }
+            coefficients_out.items.push_back(rows_out);
+        }
+        task_out.fields["maxRelativeRadius"] = jnum(max_relative_radius);
+        task_out.fields["coefficients"] = coefficients_out;
+        tasks_out.items.push_back(task_out);
+        output_total += elapsed_seconds(output_start, Clock::now());
+    }
+    fjson::Value result = jobj();
+    result.fields["status"] = jstr("success");
+    result.fields["schema"] = jstr(request.at("schema").text);
+    result.fields["masterDigest"] = jstr(request.at("masterDigest").text);
+    result.fields["dimension"] = jnum(static_cast<double>(dimension));
+    result.fields["taskCount"] = jnum(static_cast<double>(tasks_value.items.size()));
+    result.fields["parseSeconds"] = jnum(parse_seconds);
+    result.fields["kernelSeconds"] = jnum(kernel_total);
+    result.fields["outputSeconds"] = jnum(output_total);
+    result.fields["outputDigits"] = jnum(static_cast<double>(output_digits));
+    result.fields["tasks"] = tasks_out;
     return result;
 }
 

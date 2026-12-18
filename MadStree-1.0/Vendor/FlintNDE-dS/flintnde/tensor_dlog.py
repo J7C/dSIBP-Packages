@@ -15,7 +15,7 @@ MadStree 只提交每个 sector 的局部基标签、quotient 稀疏映射和按
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Iterable
+from typing import Iterable
 
 from .exact_gaussian import GaussianRational
 

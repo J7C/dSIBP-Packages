@@ -176,18 +176,15 @@ def identity_matrix(dimension: int) -> acb_mat:
 def acb_midpoint_matrix(matrix: acb_mat) -> acb_mat:
     """以当前高精度中点重建矩阵，控制多段输运的区间包裹膨胀。"""
 
-    return acb_mat(
-        [
-            [acb(matrix[row, column].real.mid(), matrix[row, column].imag.mid()) for column in range(matrix.ncols())]
-            for row in range(matrix.nrows())
-        ]
-    )
+    return acb_mat([[cell.mid() for cell in row] for row in matrix.table()])
 
 
-def _arb_midpoint(value: arb) -> float:
-    """只为排序或摘要读取 Arb 中点。"""
-
-    return float(value.mid())
+def _arb_maximum(values: list[arb]) -> arb:
+    """范数取区间最大值，不能按中点丢弃重叠球的上界。"""
+    maximum = arb(0)
+    for value in values:
+        maximum = maximum.max(value)
+    return maximum
 
 
 def vector_norm_inf(vector: acb_mat) -> arb:
@@ -196,7 +193,7 @@ def vector_norm_inf(vector: acb_mat) -> arb:
     if vector.ncols() != 1:
         raise ValueError("vector_norm_inf requires a column vector")
     values = [abs(vector[row, 0]) for row in range(vector.nrows())]
-    return arb(0) if not values else max(values, key=_arb_midpoint)
+    return _arb_maximum(values)
 
 
 def matrix_norm_inf(matrix: acb_mat) -> arb:
@@ -206,7 +203,7 @@ def matrix_norm_inf(matrix: acb_mat) -> arb:
         sum((abs(matrix[row, column]) for column in range(matrix.ncols())), arb(0))
         for row in range(matrix.nrows())
     ]
-    return arb(0) if not rows else max(rows, key=_arb_midpoint)
+    return _arb_maximum(rows)
 
 
 def relative_difference_inf(primary: acb_mat, reference: acb_mat) -> arb:

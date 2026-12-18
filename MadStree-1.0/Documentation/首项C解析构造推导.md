@@ -2,7 +2,8 @@
 
 本文件给出 `MSBoundaryData` 奇异边界首项向量 C 的显式构造推导，
 并把每一步对应到代码位置。对象是 $k_0\to\infty$ 边界曲线拉回后的 dlog DE 在 $t=0$
-处的 Frobenius 首项数据；手册正文见 `用户手册.pdf` 的 generic-sector 边界一节。
+处的 Frobenius 首项数据；手册正文见 `用户手册.tex` 的 generic-sector 边界一节
+（式 `eq:generic-sector-boundary-component` 至 `eq:sector-indicial-backsubstitution`）。
 
 ## 1. 边界曲线与留数矩阵
 
@@ -57,7 +58,7 @@ $W_{s,\bm a}$（normalization×shared 因子×component 系数×anchor 因子）
 
 **对角恒等式**：按 globalIndex 次序把各 master 的 $\lambda$ 排成向量 $\bm\lambda$，
 则 $\texttt{SameQ}[\mathrm{Diagonal}[R],\bm\lambda]$ 在生产几何上精确成立
-（三顶点 ppp 首点生产请求实测 True）。
+（三顶点 ppp 首点实测 True；结构探针 `test/nde_first_point/results_test/f1_structure.json`）。
 这正是 $R$ 对角元本身就是各 master 的 Hankel 指数这一事实的矩阵表述。
 
 ## 3. 首项系统
@@ -154,6 +155,8 @@ $C[r]=1$ 两路线一致。
 同请求（三顶点 ppp 首点、25 master、80 位）：
 
 - 25/25 分支 `analyticQuotient` 路线，`analyticEqualsRooted` 精确 True、
-  Together 残差精确为 0；解析与 rooted 两路线的序列化载荷逐字符一致（201,591 字符）。
+  Together 残差精确为 0；序列化载荷与 v0.21 逐字符一致（201,591 字符）。
 - 四类 fail-closed 触发各自返回正确标签，回退 rooted 结果与未触发解析构造一致，
-  无关分支不受影响。
+  无关分支不受影响（`results_test/f1_failclosed.json`）。
+- 全链首点与逐项计时、回归套件结果见包根 `更新日志.md` v0.22 节与
+  `test/nde_first_point/results_test/disposition_summary.md`。

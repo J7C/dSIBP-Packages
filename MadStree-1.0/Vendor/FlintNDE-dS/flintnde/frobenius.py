@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import math
+import os
 import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -16,11 +17,11 @@ from typing import Any, Callable
 from flint import acb, acb_mat, arb
 
 from .core import current_working_digits, identity_matrix
+from .polynomial_letters import recurrence_history
 from .exact_gaussian import (
     GaussianMatrix,
     GaussianRational,
     canonical_exact_solve,
-    exact_column,
     exact_matrix_from_columns,
     gaussian_rational,
 )
@@ -90,6 +91,8 @@ class RegularSingularSystem:
     residue_exact: list[list[Any]]
     regular_coefficients_exact: tuple[list[list[Any]], ...]
     name: str = "regular-singular-system"
+    polynomial_letters: tuple = ()
+    history_factory: Any = None
 
     @property
     def dimension(self) -> int:
@@ -118,6 +121,8 @@ class RegularSingularSystem:
             raise ValueError("power-log series order must be positive")
         residue = _exact_matrix(self.residue_exact).to_acb()
         regular = [_exact_matrix(records).to_acb() for records in self.regular_coefficients_exact]
+        if self.polynomial_letters or self.history_factory is not None:
+            return residue, []
         regular.extend(acb_mat(self.dimension, self.dimension) for _ in range(order - len(regular)))
         return residue, regular[:order]
 
@@ -153,12 +158,13 @@ def _single_root_manifest(
     root: GaussianRational,
     nilpotent: GaussianMatrix,
     nilpotency_index: int,
+    geometric_multiplicity: int,
     spectrum_source: str | None,
 ) -> dict[str, Any]:
-    """单根任意 Jordan 结构的 manifest；n=0 对数阶 = nilpotency index - 1。"""
+    """单根的几何重数是 Jordan 块数，不是广义本征空间维数。"""
 
     return {
-        **_manifest_common(system, dimension, [root], [dimension], [dimension], spectrum_source),
+        **_manifest_common(system, dimension, [root], [dimension], [geometric_multiplicity], spectrum_source),
         "route": "single_root_jordan_exact_gate",
         "root_exact": str(root),
         "nilpotent_exact": _matrix_records(nilpotent),
@@ -171,36 +177,21 @@ def _single_root_manifest(
     }
 
 
-def _diagonalizable_manifest(
+def _diagonalizable_gate_recurrence(
     system: RegularSingularSystem,
     dimension: int,
-    residue: GaussianMatrix,
-    regular: list[GaussianMatrix],
     roots: list[GaussianRational],
-    root_multiplicities: list[int],
-    geometric_multiplicities: list[int],
-    nullspaces: list[list[GaussianMatrix]],
-    spectrum_source: str | None,
-) -> dict[str, Any]:
-    """可对角化 residue 的 Lagrange projector 与整数差共振 gate manifest。"""
+    projectors: list[GaussianMatrix],
+    solution_roots: list[GaussianRational],
+    initial_vectors: list[GaussianMatrix],
+    regular: list[GaussianMatrix],
+) -> tuple[dict[str, bool], int, int]:
+    """可对角化谱的整数差共振 gate 精确递推；exact 路线与三角快路线共用。
 
-    identity = _exact_identity(dimension)
-    if sum(geometric_multiplicities) != dimension:
-        raise ValueError(
-            f"{system.name}: mixed-root defective residue needs explicit analytic Jordan-chain data"
-        )
-    projectors: list[GaussianMatrix] = []
-    for root in roots:
-        projector = identity
-        for other in roots:
-            if other != root:
-                projector = projector * (residue - identity * other) / (root - other)
-        projectors.append(projector)
-    projector_sum = GaussianMatrix.zero(dimension, dimension)
-    for projector in projectors:
-        projector_sum += projector
-    if not (projector_sum - identity).is_zero:
-        raise ValueError(f"{system.name}: exact spectral projectors failed completeness")
+    输入投影子/解序由调用方给出（canonical 用 Lagrange 插值与零空间，
+    三角快路线用移位除法），递推本体只依赖这些数据，保证两条路线对同一
+    局部系统给出逐位一致的 gates、log 阶与 gate 阶。
+    """
 
     positive_integer_differences = [
         int((left - right).real)
@@ -216,27 +207,26 @@ def _diagonalizable_manifest(
         GaussianMatrix.zero(dimension, dimension)
         for _ in range(gate_order - len(regular_gate))
     )
-    solution_roots: list[GaussianRational] = []
-    initial_vectors: list[GaussianMatrix] = []
-    for root, vectors in zip(roots, nullspaces):
-        for vector in vectors:
-            solution_roots.append(root)
-            initial_vectors.append(vector)
     gates: dict[str, bool] = {}
     actual_maximum_log_degree = 0
-
-    for solution_index, (root, initial) in enumerate(zip(solution_roots, initial_vectors), start=1):
+    for solution_index, (root, initial) in enumerate(zip(solution_roots, initial_vectors, strict=True), start=1):
         series: list[list[GaussianMatrix]] = [[initial]]
+        finite = recurrence_history(system, 1, exact=True)
+        if finite is not None:
+            finite.push([initial])
         for degree in range(1, gate_order + 1):
             previous_log_degree = max(len(item) for item in series) - 1
             right_by_log = [
                 GaussianMatrix.zero(dimension, 1)
                 for _ in range(previous_log_degree + 1)
             ]
-            for regular_degree in range(degree):
-                earlier = series[degree - 1 - regular_degree]
-                for log_degree, coefficient in enumerate(earlier):
-                    right_by_log[log_degree] += regular_gate[regular_degree] * coefficient
+            if finite is not None:
+                right_by_log = finite.right()
+            else:
+                for regular_degree in range(degree):
+                    earlier = series[degree - 1 - regular_degree]
+                    for log_degree, coefficient in enumerate(earlier):
+                        right_by_log[log_degree] += regular_gate[regular_degree] * coefficient
             absolute_power = root + degree
             if absolute_power not in roots:
                 inverse = GaussianMatrix.zero(dimension, dimension)
@@ -281,6 +271,51 @@ def _diagonalizable_manifest(
                 len(coefficients) - 1,
             )
             series.append(coefficients)
+            if finite is not None:
+                finite.push(coefficients)
+    return gates, actual_maximum_log_degree, gate_order
+
+
+def _diagonalizable_manifest(
+    system: RegularSingularSystem,
+    dimension: int,
+    residue: GaussianMatrix,
+    regular: list[GaussianMatrix],
+    roots: list[GaussianRational],
+    root_multiplicities: list[int],
+    geometric_multiplicities: list[int],
+    nullspaces: list[list[GaussianMatrix]],
+    spectrum_source: str | None,
+) -> dict[str, Any]:
+    """可对角化 residue 的 Lagrange projector 与整数差共振 gate manifest。"""
+
+    identity = _exact_identity(dimension)
+    if sum(geometric_multiplicities) != dimension:
+        raise ValueError(
+            f"{system.name}: mixed-root defective residue needs explicit analytic Jordan-chain data"
+        )
+    projectors: list[GaussianMatrix] = []
+    for root in roots:
+        projector = identity
+        for other in roots:
+            if other != root:
+                projector = projector * (residue - identity * other) / (root - other)
+        projectors.append(projector)
+    projector_sum = GaussianMatrix.zero(dimension, dimension)
+    for projector in projectors:
+        projector_sum += projector
+    if not (projector_sum - identity).is_zero:
+        raise ValueError(f"{system.name}: exact spectral projectors failed completeness")
+
+    solution_roots: list[GaussianRational] = []
+    initial_vectors: list[GaussianMatrix] = []
+    for root, vectors in zip(roots, nullspaces):
+        for vector in vectors:
+            solution_roots.append(root)
+            initial_vectors.append(vector)
+    gates, actual_maximum_log_degree, gate_order = _diagonalizable_gate_recurrence(
+        system, dimension, roots, projectors, solution_roots, initial_vectors, regular,
+    )
 
     return {
         **_manifest_common(
@@ -299,6 +334,217 @@ def _diagonalizable_manifest(
     }
 
 
+def _triangular_upper_terms(
+    residue: GaussianMatrix, dimension: int
+) -> list[list[tuple[int, GaussianRational]]]:
+    """按行收集严格上三角非零元 ``(column, value)``，供移位除法复用。"""
+
+    rows: list[list[tuple[int, GaussianRational]]] = []
+    for row in range(dimension):
+        terms = []
+        for column in range(row + 1, dimension):
+            value = GaussianRational(residue.real[row, column], residue.imag[row, column])
+            if value.real != 0 or value.imag != 0:
+                terms.append((column, value))
+        rows.append(terms)
+    return rows
+
+
+def _triangular_eigenvector(
+    diagonal: list[GaussianRational],
+    row_terms: list[list[tuple[int, GaussianRational]]],
+    axis: int,
+    root: GaussianRational,
+) -> list[GaussianRational] | None:
+    """右本征向量：自轴向上按 ``a_i - root`` 标量移位除法，支撑落在轴前缀内。
+
+    对角元与 root 同值的行是约束行（重根组内）：须精确为零，否则该留数
+    不可对角化，返回 ``None`` 让调用方回退 canonical 路线。
+    """
+
+    dimension = len(diagonal)
+    vector = [GaussianRational(0) for _ in range(dimension)]
+    vector[axis] = GaussianRational(1)
+    for row in range(axis - 1, -1, -1):
+        total = GaussianRational(0)
+        for column, value in row_terms[row]:
+            if column <= axis:
+                total += value * vector[column]
+        if diagonal[row] == root:
+            if total.real != 0 or total.imag != 0:
+                return None
+            continue
+        vector[row] = -total / (diagonal[row] - root)
+    return vector
+
+
+def _triangular_left_eigenvector(
+    diagonal: list[GaussianRational],
+    column_terms: list[list[tuple[int, GaussianRational]]],
+    axis: int,
+    root: GaussianRational,
+) -> list[GaussianRational] | None:
+    """左本征向量：按列自左向右前代 ``a_j - root`` 移位除法，支撑落在轴后缀内。
+
+    同值列（重根组内）是约束列：须精确为零，否则返回 ``None``。
+    """
+
+    dimension = len(diagonal)
+    vector = [GaussianRational(0) for _ in range(dimension)]
+    vector[axis] = GaussianRational(1)
+    for column in range(dimension):
+        if column == axis:
+            continue
+        total = GaussianRational(0)
+        for row, value in column_terms[column]:
+            total += vector[row] * value
+        if diagonal[column] == root:
+            if total.real != 0 or total.imag != 0:
+                return None
+            continue
+        vector[column] = -total / (diagonal[column] - root)
+    return vector
+
+
+def _triangular_column_vector(
+    values: list[GaussianRational], dimension: int
+) -> GaussianMatrix:
+    """把高斯有理分量列表拼成 exact 列矩阵。"""
+
+    vector = GaussianMatrix.zero(dimension, 1)
+    for row, value in enumerate(values):
+        vector.real[row, 0] = value.real
+        vector.imag[row, 0] = value.imag
+    return vector
+
+
+def _triangular_residue_manifest(
+    system: RegularSingularSystem,
+    residue: GaussianMatrix,
+    regular: list[GaussianMatrix],
+    spectrum_source: str | None,
+    known_roots: Sequence[Any] | None = None,
+) -> dict[str, Any] | None:
+    """严格上三角 residue 的解析 manifest：移位除法直读谱、投影子与领头向量。
+
+    上三角 residue 的谱就是对角元；右/左本征向量用 ``a_i - root`` 标量移位
+    除法逐轴解出（支撑分别限制在轴前缀/后缀内），重根组内的约束行/列须精确
+    为零（否则该留数含 Jordan 块，回退 canonical）。谱投影子由组内右/左向量
+    的配对矩阵求逆对偶化构造，互异时退化为秩一 ``v u / (u v)``，省去特征
+    多项式求根、零空间 RREF 与 Lagrange 投影子矩阵乘。整数差共振 gate 仍走
+    与 canonical 共享的精确递推，两条路线逐位一致。出现下三角非零元、单根谱
+    （保持 canonical single-root 语义）、Jordan 约束破坏、配对矩阵奇异或声称
+    谱与对角谱不一致时返回 ``None``，由调用方回退 canonical 精确路线。
+    """
+
+    dimension = residue.nrows
+    for row in range(dimension):
+        for column in range(row):
+            if residue.real[row, column] != 0 or residue.imag[row, column] != 0:
+                return None
+    diagonal = [
+        GaussianRational(residue.real[index, index], residue.imag[index, index])
+        for index in range(dimension)
+    ]
+    axes_by_root: dict[GaussianRational, list[int]] = {}
+    for index, value in enumerate(diagonal):
+        axes_by_root.setdefault(value, []).append(index)
+    if len(axes_by_root) == 1:
+        return None
+    if known_roots is not None:
+        claimed: dict[str, int] = {}
+        for value in known_roots:
+            key = str(gaussian_rational(value))
+            claimed[key] = claimed.get(key, 0) + 1
+        if claimed != {str(root): len(axes) for root, axes in axes_by_root.items()}:
+            return None
+        roots: list[GaussianRational] = []
+        for value in known_roots:
+            root = gaussian_rational(value)
+            if root not in roots:
+                roots.append(root)
+    else:
+        roots = list(axes_by_root)
+    row_terms = _triangular_upper_terms(residue, dimension)
+    column_terms: list[list[tuple[int, GaussianRational]]] = [
+        [] for _ in range(dimension)
+    ]
+    for row, terms in enumerate(row_terms):
+        for column, value in terms:
+            column_terms[column].append((row, value))
+    projectors: list[GaussianMatrix] = []
+    initial_vectors: list[GaussianMatrix] = []
+    for root in roots:
+        right_vectors = []
+        left_vectors = []
+        for axis in axes_by_root[root]:
+            right = _triangular_eigenvector(diagonal, row_terms, axis, root)
+            left = _triangular_left_eigenvector(diagonal, column_terms, axis, root)
+            if right is None or left is None:
+                return None
+            right_vectors.append(right)
+            left_vectors.append(left)
+        size = len(axes_by_root[root])
+        pairing = GaussianMatrix.zero(size, size)
+        for row in range(size):
+            for column in range(size):
+                value = GaussianRational(0)
+                for index in range(dimension):
+                    value += left_vectors[row][index] * right_vectors[column][index]
+                pairing.real[row, column] = value.real
+                pairing.imag[row, column] = value.imag
+        try:
+            dual = pairing.inverse()
+        except (ZeroDivisionError, ValueError):
+            return None
+        entries = [[GaussianRational(0) for _ in range(dimension)] for _ in range(dimension)]
+        for row in range(size):
+            for column in range(size):
+                coefficient = dual.scalar(row, column)
+                if coefficient.real == 0 and coefficient.imag == 0:
+                    continue
+                scaled_right = [
+                    right_vectors[row][index] * coefficient for index in range(dimension)
+                ]
+                for i in range(dimension):
+                    if scaled_right[i].real == 0 and scaled_right[i].imag == 0:
+                        continue
+                    for j in range(dimension):
+                        if left_vectors[column][j].real == 0 and left_vectors[column][j].imag == 0:
+                            continue
+                        entries[i][j] += scaled_right[i] * left_vectors[column][j]
+        projector = GaussianMatrix.zero(dimension, dimension)
+        for i in range(dimension):
+            for j in range(dimension):
+                projector.real[i, j] = entries[i][j].real
+                projector.imag[i, j] = entries[i][j].imag
+        projectors.append(projector)
+        for right in right_vectors:
+            initial_vectors.append(_triangular_column_vector(right, dimension))
+    solution_roots = [root for root in roots for _ in axes_by_root[root]]
+    gates, actual_maximum_log_degree, gate_order = _diagonalizable_gate_recurrence(
+        system, dimension, roots, projectors, solution_roots, initial_vectors, regular,
+    )
+    return {
+        **_manifest_common(
+            system, dimension, roots,
+            [len(axes_by_root[root]) for root in roots],
+            [len(axes_by_root[root]) for root in roots],
+            spectrum_source,
+        ),
+        "route": "diagonalizable_roots_exact_gate",
+        "residue_structure": "upper_triangular",
+        "root_exact": None,
+        "nilpotent_exact": None,
+        "maximum_log_degree": actual_maximum_log_degree,
+        "projectors_exact": [_matrix_records(projector) for projector in projectors],
+        "solution_roots_exact": [str(root) for root in solution_roots],
+        "initial_vectors_exact": [_vector_records(vector) for vector in initial_vectors],
+        "resonance_gates": gates,
+        "gate_series_order": gate_order,
+    }
+
+
 def build_exact_frobenius_manifest(
     system: RegularSingularSystem,
 ) -> dict[str, Any]:
@@ -306,6 +552,10 @@ def build_exact_frobenius_manifest(
 
     residue, regular = system.exact_data()
     dimension = residue.nrows
+    if os.environ.get("FH_TRIANGULAR_RESIDUE", "1") == "1":
+        manifest = _triangular_residue_manifest(system, residue, regular, None)
+        if manifest is not None:
+            return manifest
     identity = _exact_identity(dimension)
     try:
         root_records = residue.charpoly().gaussian_rational_roots()
@@ -330,7 +580,7 @@ def build_exact_frobenius_manifest(
         if nilpotency_index is None:
             raise ValueError(f"{system.name}: single-root residue failed the nilpotency gate")
         return _single_root_manifest(
-            system, dimension, root, nilpotent, nilpotency_index, None,
+            system, dimension, root, nilpotent, nilpotency_index, geometric_multiplicities[0], None,
         )
     return _diagonalizable_manifest(
         system, dimension, residue, regular, roots, root_multiplicities,
@@ -380,6 +630,12 @@ def build_known_roots_frobenius_manifest(
             f"{system.name}: known indicial roots claim total multiplicity "
             f"{sum(root_multiplicities)} but the system dimension is {dimension}"
         )
+    if os.environ.get("FH_TRIANGULAR_RESIDUE", "1") == "1":
+        manifest = _triangular_residue_manifest(
+            system, residue, regular, "known_roots", known_roots=known_roots
+        )
+        if manifest is not None:
+            return manifest
     kernels_by_root: dict[GaussianRational, list[list[GaussianMatrix]]] = {}
     nilpotency_by_root: dict[GaussianRational, int] = {}
     nullspaces: list[list[GaussianMatrix]] = []
@@ -402,7 +658,7 @@ def build_known_roots_frobenius_manifest(
         root = roots[0]
         return _single_root_manifest(
             system, dimension, root, residue - identity * root,
-            nilpotency_by_root[root], "known_roots",
+            nilpotency_by_root[root], geometric_multiplicities[0], "known_roots",
         )
     if geometric_multiplicities == root_multiplicities:
         return _diagonalizable_manifest(
@@ -500,14 +756,52 @@ def build_frobenius_manifest(
 
     ``known_roots`` 提供已知 indicial roots（exact 输入专用）时走验证式
     manifest，不解特征多项式；不提供则维持原有 exact/numeric 判别。
+
+    exact 输入的 manifest 在系统对象上按路线缓存（同一局部系统在预检低阶
+    与生产高阶被重复请求）。known_roots 请求若与已缓存的 charpoly 独立谱
+    逐根逐重数完全一致，直接复用该 manifest：charpoly 谱是代数重数的一手
+    来源，等价于比核链验证更强的双源核对；不一致则照常走核链验证并按原
+    语义报错。
     """
 
     if isinstance(system, RegularSingularSystem):
         if options is not None:
             raise TypeError("exact Frobenius input does not accept numerical options")
-        if known_roots is not None:
-            return build_known_roots_frobenius_manifest(system, known_roots)
-        return build_exact_frobenius_manifest(system)
+        cache = getattr(system, "_frobenius_manifest_cache", None)
+        if cache is None:
+            cache = {}
+            object.__setattr__(system, "_frobenius_manifest_cache", cache)
+        if known_roots is None:
+            cached = cache.get("exact")
+            if cached is not None:
+                return {**cached}
+            manifest = build_exact_frobenius_manifest(system)
+            cache["exact"] = manifest
+            return {**manifest}
+        claimed_counts: dict[str, int] = {}
+        for value in known_roots:
+            key = str(gaussian_rational(value))
+            claimed_counts[key] = claimed_counts.get(key, 0) + 1
+        route_key = ("known", tuple(sorted(claimed_counts.items())))
+        cached = cache.get(route_key)
+        if cached is not None:
+            return {**cached}
+        exact_manifest = cache.get("exact")
+        if (
+            exact_manifest is not None
+            and exact_manifest.get("status") == "passed"
+            and claimed_counts
+            == dict(zip(
+                exact_manifest["roots_exact"],
+                (int(value) for value in exact_manifest["root_multiplicities"]),
+            ))
+        ):
+            reused = {**exact_manifest, "spectrum_source": "known_roots"}
+            cache[route_key] = reused
+            return {**reused}
+        manifest = build_known_roots_frobenius_manifest(system, known_roots)
+        cache[route_key] = manifest
+        return {**manifest}
     if isinstance(system, NumericalRegularSingularSystem):
         if known_roots is not None:
             raise TypeError("known indicial roots require exact RegularSingularSystem input")
@@ -595,7 +889,11 @@ def build_exact_power_log_series(
             [nilpotent**log_degree / math.factorial(log_degree)]
             for log_degree in range(maximum_log_degree + 1)
         ]
+        finite = recurrence_history(system, dimension, exact=True)
+        if finite is not None:
+            finite.push([item[0] for item in by_log])
         for degree in range(1, series_order + 1):
+            finite_right = finite.right() if finite is not None else None
             inverse = (identity * degree - nilpotent).inverse()
             degree_coefficients = [
                 GaussianMatrix.zero(dimension, dimension)
@@ -603,13 +901,18 @@ def build_exact_power_log_series(
             ]
             for log_degree in range(maximum_log_degree, -1, -1):
                 right = GaussianMatrix.zero(dimension, dimension)
-                for regular_degree in range(degree):
-                    right += regular[regular_degree] * by_log[log_degree][degree - 1 - regular_degree]
+                if finite_right is not None:
+                    right = finite_right[log_degree]
+                else:
+                    for regular_degree in range(degree):
+                        right += regular[regular_degree] * by_log[log_degree][degree - 1 - regular_degree]
                 if log_degree < maximum_log_degree:
                     right -= degree_coefficients[log_degree + 1] * (log_degree + 1)
                 degree_coefficients[log_degree] = inverse * right
             for log_degree, coefficient in enumerate(degree_coefficients):
                 by_log[log_degree].append(coefficient)
+            if finite is not None:
+                finite.push(degree_coefficients)
         solutions: list[tuple[tuple[GaussianMatrix, ...], ...]] = []
         for column in range(dimension):
             solutions.append(
@@ -650,16 +953,22 @@ def build_exact_power_log_series(
         zip(solution_roots, initial_vectors), start=1
     ):
         series: list[list[GaussianMatrix]] = [[initial]]
+        finite = recurrence_history(system, 1, exact=True)
+        if finite is not None:
+            finite.push([initial])
         for degree in range(1, series_order + 1):
             previous_log_degree = max(len(item) for item in series) - 1
             right_by_log = [
                 GaussianMatrix.zero(dimension, 1)
                 for _ in range(previous_log_degree + 1)
             ]
-            for regular_degree in range(degree):
-                earlier = series[degree - 1 - regular_degree]
-                for log_degree, coefficient in enumerate(earlier):
-                    right_by_log[log_degree] += regular[regular_degree] * coefficient
+            if finite is not None:
+                right_by_log = finite.right()
+            else:
+                for regular_degree in range(degree):
+                    earlier = series[degree - 1 - regular_degree]
+                    for log_degree, coefficient in enumerate(earlier):
+                        right_by_log[log_degree] += regular[regular_degree] * coefficient
             absolute_power = root + degree
             if absolute_power not in projectors:
                 inverse = GaussianMatrix.zero(dimension, dimension)
@@ -698,6 +1007,8 @@ def build_exact_power_log_series(
                 while len(coefficients) > 1 and coefficients[-1].is_zero:
                     coefficients.pop()
             series.append(coefficients)
+            if finite is not None:
+                finite.push(coefficients)
         all_series.append(tuple(tuple(item) for item in series))
     return ExactPowerLogSeries(tuple(solution_roots), tuple(all_series))
 
@@ -793,17 +1104,23 @@ def _defective_exact_series(
             degree_zero.append(image / math.factorial(power))
         maximum_log_degree = max(maximum_log_degree, len(degree_zero) - 1)
         series: list[list[GaussianMatrix]] = [degree_zero]
+        finite = recurrence_history(system, 1, exact=True)
+        if finite is not None:
+            finite.push(degree_zero)
         for degree in range(1, series_order + 1):
             gamma = root + degree
             right_top = max(len(series[degree - k]) - 1 for k in range(1, degree + 1))
-            right = []
-            for log_degree in range(right_top + 1):
-                total = GaussianMatrix.zero(dimension, 1)
-                for k in range(1, degree + 1):
-                    earlier = series[degree - k]
-                    if log_degree < len(earlier):
-                        total += regular[k - 1] * earlier[log_degree]
-                right.append(total)
+            if finite is not None:
+                right = finite.right()
+            else:
+                right = []
+                for log_degree in range(right_top + 1):
+                    total = GaussianMatrix.zero(dimension, 1)
+                    for k in range(1, degree + 1):
+                        earlier = series[degree - k]
+                        if log_degree < len(earlier):
+                            total += regular[k - 1] * earlier[log_degree]
+                    right.append(total)
             if gamma not in root_positions:
                 inverse = inverse_cache.get(gamma)
                 if inverse is None:
@@ -856,6 +1173,8 @@ def _defective_exact_series(
                 coefficients.pop()
             maximum_log_degree = max(maximum_log_degree, len(coefficients) - 1)
             series.append(coefficients)
+            if finite is not None:
+                finite.push(coefficients)
         all_series.append(tuple(tuple(item) for item in series))
     return (
         ExactPowerLogSeries(tuple(solution_roots), tuple(all_series)),
@@ -915,6 +1234,7 @@ def _build_single_root_basis_from_data(
     nilpotent: acb_mat,
     manifest: dict[str, Any],
     series_order: int,
+    letter_system=None,
 ) -> PowerLogBasis:
     """由已数值化的单根 Jordan 数据构造 power-log 基。"""
 
@@ -926,7 +1246,11 @@ def _build_single_root_basis_from_data(
         if log_degree > 0:
             nilpotent_power = nilpotent_power * nilpotent
         coefficient_by_log.append([nilpotent_power / acb(math.factorial(log_degree))])
+    finite = recurrence_history(letter_system, dimension) if letter_system is not None else None
+    if finite is not None:
+        finite.push([item[0] for item in coefficient_by_log])
     for degree in range(1, series_order + 1):
+        finite_right = finite.right() if finite is not None else None
         operator_inverse = acb_mat(dimension, dimension)
         nilpotent_power = acb_mat(identity)
         for nilpotent_degree in range(maximum_log_degree + 1):
@@ -935,13 +1259,18 @@ def _build_single_root_basis_from_data(
         degree_coefficients = [acb_mat(dimension, dimension) for _ in range(maximum_log_degree + 1)]
         for log_degree in range(maximum_log_degree, -1, -1):
             right = acb_mat(dimension, dimension)
-            for regular_degree in range(degree):
-                right += regular[regular_degree] * coefficient_by_log[log_degree][degree - 1 - regular_degree]
+            if finite_right is not None:
+                right = finite_right[log_degree]
+            else:
+                for regular_degree in range(degree):
+                    right += regular[regular_degree] * coefficient_by_log[log_degree][degree - 1 - regular_degree]
             if log_degree < maximum_log_degree:
                 right -= degree_coefficients[log_degree + 1] * acb(log_degree + 1)
             degree_coefficients[log_degree] = operator_inverse * right
         for log_degree, coefficient in enumerate(degree_coefficients):
             coefficient_by_log[log_degree].append(coefficient)
+        if finite is not None:
+            finite.push(degree_coefficients)
 
     def evaluate(point: acb) -> acb_mat:
         logarithm = point.log()
@@ -969,6 +1298,7 @@ def _build_single_root_basis(
         regular=regular,
         root=gaussian_rational(manifest["root_exact"]).to_acb(),
         nilpotent=_exact_matrix(manifest["nilpotent_exact"]).to_acb(),
+        letter_system=system,
         manifest=manifest,
         series_order=series_order,
     )
@@ -1029,6 +1359,7 @@ def _build_diagonalizable_no_log_batch(
     initial_vectors: list[acb_mat],
     manifest: dict[str, Any],
     series_order: int,
+    letter_system=None,
 ) -> PowerLogBasis | None:
     """全零共振 gate 时用本征基移位逆一次构造整批无 log 级数。
 
@@ -1046,21 +1377,57 @@ def _build_diagonalizable_no_log_batch(
     )
     inverse_similarity = similarity.inv()
     history: list[acb_mat] = [similarity]
+    finite = recurrence_history(letter_system, count) if letter_system is not None else None
+    if finite is not None:
+        finite.push([similarity])
+    solver = getattr(finite, "solve_shifted", None) if finite is not None else None
+    # ``a_j+n-root_i`` 的 n=0 基值与精确共振阶一次性预计算；逐阶逐元素只做
+    # C 层 acb 加法，替代每元素的 GaussianRational 加法加 to_acb 重建。
+    # solve_shifted 在精确共振阶会返回 None 落回本征基除法，故两种路线都要备好。
+    # 轴的本征值取 solution_roots_exact[axis]：similarity 的列按解根分组排列，
+    # 第 axis 轴的移位逆除数是 a_j+n-mu_axis；用去重 roots_exact[axis] 在重根
+    # 谱（k<dim）下会挂错轴并留下未填零行（v0.22 批构造的既有缺陷）。
+    base_denominators: list[list[acb]] = []
+    resonance_degrees: list[list[int]] = []
+    for axis_root in solution_roots_exact:
+        base_row: list[acb] = []
+        resonance_row: list[int] = []
+        for solution_root in solution_roots_exact:
+            difference = solution_root - axis_root
+            base_row.append(difference.to_acb())
+            negative = -difference
+            resonance_row.append(
+                int(negative.real)
+                if negative.imag == 0 and negative.real.q == 1 and negative.real >= 1
+                else 0
+            )
+        base_denominators.append(base_row)
+        resonance_degrees.append(resonance_row)
     for degree in range(1, series_order + 1):
         right = acb_mat(dimension, count)
-        for regular_degree in range(min(degree, len(regular))):
-            right += regular[regular_degree] * history[degree - 1 - regular_degree]
-        transformed = inverse_similarity * right
-        scaled = acb_mat(dimension, count)
-        for column, solution_root in enumerate(solution_roots_exact):
-            shifted = solution_root + degree
-            for axis, spectral_root in enumerate(roots_exact):
-                if shifted == spectral_root:
-                    continue
-                scaled[axis, column] = (
-                    transformed[axis, column] / (shifted - spectral_root).to_acb()
-                )
-        history.append(similarity * scaled)
+        if finite is not None:
+            right = finite.right()[0]
+        else:
+            for regular_degree in range(min(degree, len(regular))):
+                right += regular[regular_degree] * history[degree - 1 - regular_degree]
+        coefficient = solver(right, solution_roots_exact, degree) if solver is not None else None
+        if coefficient is None:
+            transformed = inverse_similarity * right
+            scaled = acb_mat(dimension, count)
+            shift = acb(degree)
+            for axis in range(count):
+                base_row = base_denominators[axis]
+                resonance_row = resonance_degrees[axis]
+                for column in range(count):
+                    if degree == resonance_row[column]:
+                        continue
+                    scaled[axis, column] = (
+                        transformed[axis, column] / (base_row[column] + shift)
+                    )
+            coefficient = similarity * scaled
+        history.append(coefficient)
+        if finite is not None:
+            finite.push([history[-1]])
 
     if not _no_log_history_certified(history):
         warnings.warn(
@@ -1135,6 +1502,7 @@ def _build_diagonalizable_basis(
                 initial_vectors,
                 manifest,
                 series_order,
+                letter_system=system,
             )
         except ZeroDivisionError:
             basis = None
@@ -1146,13 +1514,19 @@ def _build_diagonalizable_basis(
         zip(solution_roots_exact, initial_vectors), start=1
     ):
         series: list[list[acb_mat]] = [[initial]]
+        finite = recurrence_history(system, 1, exact=False)
+        if finite is not None:
+            finite.push([initial])
         for degree in range(1, series_order + 1):
             previous_log_degree = max(len(item) for item in series) - 1
             right_by_log = [acb_mat(dimension, 1) for _ in range(previous_log_degree + 1)]
-            for regular_degree in range(degree):
-                earlier = series[degree - 1 - regular_degree]
-                for log_degree, coefficient in enumerate(earlier):
-                    right_by_log[log_degree] += regular[regular_degree] * coefficient
+            if finite is not None:
+                right_by_log = finite.right()
+            else:
+                for regular_degree in range(degree):
+                    earlier = series[degree - 1 - regular_degree]
+                    for log_degree, coefficient in enumerate(earlier):
+                        right_by_log[log_degree] += regular[regular_degree] * coefficient
             absolute_power = root_exact + degree
             if absolute_power not in projectors:
                 inverse = acb_mat(dimension, dimension)
@@ -1193,6 +1567,8 @@ def _build_diagonalizable_basis(
                     coefficients.pop()
             actual_maximum_log_degree = max(actual_maximum_log_degree, len(coefficients) - 1)
             series.append(coefficients)
+            if finite is not None:
+                finite.push(coefficients)
         series_by_solution.append(series)
 
     def evaluate(point: acb) -> acb_mat:

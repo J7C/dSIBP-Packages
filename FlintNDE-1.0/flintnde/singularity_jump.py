@@ -41,7 +41,7 @@ from .core import (
     require_exact_keys,
     retained_serialization_digits,
 )
-from .singular_targets import classify_singular_sample_vectors
+from .singular_targets import classify_singular_terms, jump_limit_terms, singular_value_difference
 from .systems import AnalyticMatrixSystem, PartialFractionSystem
 from .transport import (
     _accuracy_target,
@@ -203,10 +203,20 @@ class SingularityJumpBasis:
         gate = arb(10) ** (-arb(max(3, digits // 2)))
         self.gate_tolerance = gate
 
-        eigenvalues, eigenvector_matrix = self.residue.eig(
-            right=True, algorithm="approx"
-        )
-        if any("nan" in str(value).lower() for value in eigenvalues):
+        # 对角阵直接保留输入球与坐标轴；近似谱的中点相等不能证明重根。
+        diagonal = all(self.residue[i, j].is_zero() for i in range(dimension)
+                       for j in range(dimension) if i != j)
+        if diagonal:
+            eigenvalues = [self.residue[i, i] for i in range(dimension)]
+            eigenvector_matrix = acb_mat(dimension, dimension)
+            for i in range(dimension):
+                eigenvector_matrix[i, i] = 1
+        else:
+            try:
+                eigenvalues, eigenvector_matrix = self.residue.eig(right=True)
+            except ValueError as error:
+                raise SingularityJumpError("unresolved spectrum; use the exact route") from error
+        if any(not value.is_finite() for value in eigenvalues):
             raise SingularityJumpError(
                 f"{system.name}: pole {self.pole.str(30)} residue spectrum is uncertain"
             )
@@ -240,12 +250,21 @@ class SingularityJumpBasis:
                     "structure needs the exact rational route"
                 )
         determinant = eigenvector_matrix.det()
-        if determinant.contains(0):
+        if not determinant.is_finite() or determinant.contains(0):
             raise SingularityJumpError(
                 f"{system.name}: pole {self.pole.str(30)} residue eigenvector matrix "
                 "is numerically singular; the local structure needs the exact route"
             )
-        self.exponents = [acb(value.mid()) for value in eigenvalues]
+        # 近简并或整数差附近，近似本征向量和小残差都不足以排除 Jordan 链或共振。
+        for i, root in enumerate(eigenvalues):
+            for other in eigenvalues[:i]:
+                gap = root - other
+                if diagonal and gap.is_zero():
+                    continue
+                shift = (abs(gap.real).mid() + arb("0.5")).floor()
+                if not abs(acb(abs(gap.real) - shift, gap.imag)) > gate:
+                    raise SingularityJumpError("unresolved or resonant spectrum; use the exact route")
+        self.exponents = eigenvalues
         self.eigenvector_matrix = eigenvector_matrix
 
         # B(s)=C+Σ_{j≠*} R_j/(s-p_j) 在极点 p 处的泰勒系数，闭式生成
@@ -1551,9 +1570,12 @@ def transport_planned_path(
                     * constants
                     for exponent in sample_exponents
                 ]
-                singular_result = classify_singular_sample_vectors(
+                singular_result = classify_singular_terms(
+                    jump_limit_terms(basis.exponents, basis.series, constants, basis.gate_tolerance),
                     singular_vectors,
                     target_point=jump.pole.str(retained_serialization_digits()),
+                    match_log=incoming_local.log() + acb(0, two_pi * incoming_winding),
+                    match_vector=vector,
                     local_basis_method=basis.manifest["method"]
                     if "method" in basis.manifest
                     else basis.manifest["schema"],
@@ -1574,6 +1596,7 @@ def transport_planned_path(
                             "segment_index": index,
                             "user_point_index": assignment["user_point_index"],
                             "source": assignment["source"],
+                            "_local_result": singular_result,
                             "values": singular_result.values,
                             "component_classifications": (
                                 singular_result.component_classifications
@@ -1838,29 +1861,21 @@ def transport_planned_path_refined(
             )
         singular_difference = arb(0)
         for primary_item, reference_item in zip(primary_singular, reference_singular):
-            if (
-                primary_item["user_point_index"] != reference_item["user_point_index"]
-                or primary_item["component_classifications"]
-                != reference_item["component_classifications"]
-            ):
-                raise SingularityJumpError(
-                    "primary/reference singular-target classifications do not agree"
-                )
-            for primary_value, reference_value in zip(
-                primary_item["values"], reference_item["values"]
-            ):
-                if isinstance(primary_value, str) or isinstance(reference_value, str):
-                    if primary_value != reference_value:
-                        raise SingularityJumpError(
-                            "primary/reference singular-target divergence states do not agree"
-                        )
-                    continue
-                denominator = max(arb(1), abs(reference_value), key=lambda item: float(item.mid()))
-                singular_difference = max(
-                    singular_difference,
-                    abs(primary_value - reference_value) / denominator,
-                )
-        difference = max(difference, singular_difference)
+            if primary_item["user_point_index"] != reference_item["user_point_index"]:
+                raise SingularityJumpError("primary/reference singular-target indices do not agree")
+            low, high = primary_item.pop("_local_result").resolve_cancellations(reference_item.pop("_local_result"))
+            if low.component_classifications != high.component_classifications:
+                raise SingularityJumpError("primary/reference singular-target classifications do not agree")
+            for item, local in ((primary_item, low.checked_against(high)), (reference_item, high)):
+                item.update(values=local.values, classification=local.classification,
+                            component_classifications=local.component_classifications, report=local.report)
+            delta = singular_value_difference(primary_item["values"], reference_item["values"])
+            if delta is None:
+                singular_difference = None
+            elif singular_difference is not None:
+                singular_difference = singular_difference.max(delta)
+        if primary_singular:
+            difference = None if singular_difference is None else difference.upper().max(singular_difference)
         result = {
             "certification_mode": "certified",
             "primary_snapshots": primary[0],
@@ -1875,15 +1890,17 @@ def transport_planned_path_refined(
                 "singular_target_results"
             ],
             "singular_target_relative_difference_inf": singular_difference,
-            "singular_target_relative_difference_midpoint": float(
-                singular_difference.mid()
+            "singular_target_relative_difference_midpoint": (
+                None if singular_difference is None else float(singular_difference.mid())
             ),
         }
-    meets_target = None if accuracy_target is None else bool(difference < accuracy_target)
+    meets_target = None if accuracy_target is None else (
+        difference is not None and bool(difference < accuracy_target)
+    )
     result.update(
         {
             "relative_difference_inf": difference,
-            "relative_difference_midpoint": float(difference.mid()),
+            "relative_difference_midpoint": None if difference is None else float(difference.mid()),
             "target_relative_error": (
                 None if accuracy_target is None else accuracy_target.str(retained_serialization_digits())
             ),

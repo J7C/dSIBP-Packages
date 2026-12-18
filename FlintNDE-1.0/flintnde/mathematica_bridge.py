@@ -584,7 +584,10 @@ def _run_execute_request(request: dict[str, Any]) -> dict[str, Any]:
         "referenceFinalVector": _vector_records(
             result["reference_snapshots"][-1], digits
         ),
-        "relativeDifferenceInf": result["relative_difference_inf"].mid().str(digits),
+        "relativeDifferenceInf": (
+            None if result["relative_difference_inf"] is None
+            else result["relative_difference_inf"].upper().str(digits)
+        ),
         "targetRelativeErrorMet": result["target_relative_error_met"],
         "primarySeconds": float(result["primary_seconds"]),
         "referenceSeconds": float(result["reference_seconds"]),
