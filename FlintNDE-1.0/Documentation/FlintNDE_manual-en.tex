@@ -22,6 +22,9 @@
 \title{FlintNDE: High-precision local-series transport for matrix differential equations}
 \date{Draft of \today}
 
+\numberwithin{equation}{section}
+\numberwithin{figure}{section}
+\numberwithin{table}{section}
 \begin{document}
 \maketitle
 
@@ -44,6 +47,7 @@ rank-one irregular point with simple distinct leading roots, a start-only formal
 series with fixed-order five-term diagnostics.  Ramified or algebraic formal reductions,
 Stokes matrices, and arbitrary Levelt--Turrittin problems remain fail closed.
 \end{abstract}
+\tableofcontents
 
 \section{Introduction}
 
@@ -292,7 +296,7 @@ parameter list is in Table~\ref{tab:regulator-api} of Sec.~\ref{subsec:public-in
 \section{Installation and dependencies}
 \label{sec:installation}
 
-The runtime requirements are Python~$\geq3.10$, \texttt{python-flint>=0.6}, and
+The runtime requirements are Python~$\geq3.10$, \texttt{python-flint>=0.9.0}, and
 \texttt{sympy>=1.12}.  After publication, install from the package index with
 \begin{verbatim}
 python -m pip install FlintNDE
@@ -487,10 +491,9 @@ requested order 38 the outgoing/incoming five-order block ratios are approximate
 $2.9034\times10^{-3}$ and $3.1998\times10^{-3}$; neither branch has reached its least term
 in the available range. Their local vectors agree with the independently implemented scalar
 second-order recurrence to $3.3\times10^{-36}$ and $9.4\times10^{-36}$, respectively; the
-separate comparison at $x=28$ remains better than $3\times10^{-18}$.  The more distant
-start amplifies Cauchy--DFT aliasing between stiff exponential branches, so this example
-uses sampling-radius fraction $0.40$; the maximum primary/reference transport difference is
-then $3.75\times10^{-22}$.
+separate comparison at $x=28$ remains better than $3\times10^{-18}$.  The ordinary segments use the pole recurrence and the recurrence for
+individual factors. The largest relative endpoint difference across the eight
+transports at orders 38 and 55 is $3.68\times10^{-22}$.
 Hence the first table row is consistent with zero at the demonstrated
 refinement scale, while the nonzero shifted row is a counterfactual boundary mismatch.  This
 is a formal/Gevrey infinity expansion, not a convergent Frobenius disk.  The example tests a
@@ -512,6 +515,24 @@ comparison at the profile end fails outright at orders 38/55.  The curve samples
 written to \texttt{transport/qnm\_2x2\_curve\_samples.json}.
 
 \section{Technical details}
+
+\subsection{Path reuse and numerical checks}
+A saved path for a rational matrix includes a digest of the reduced equation, variable and coordinate transformation.
+Replan when the equation changes or when an older file lacks a digest.
+In Python, \texttt{relative\_difference\_inf} compares the two orders at the endpoint.
+The largest discrepancy over all requested outputs and its location appear in
+\texttt{max\_output\_difference} and \texttt{worst\_output}.
+The solver also checks each local relative radius before taking the midpoint.
+It records the maximum in \texttt{max\_local\_relative\_radius}.
+The accuracy flag combines these checks. Both orders may miss the same term.
+For sensitive problems, repeat with higher orders or shorter steps.
+
+For Laurent fits, the solver checks the function at independent points and repeats the
+interpolation without the last fitting point. It records the change in each requested
+coefficient under \texttt{coefficient\_changes}. Both the validation residual and
+$|c_N-c_{N-1}|/\max(1,|c_N|)$ must meet the target.
+If the sample pool runs out first, the solver returns the current coefficients with a false accuracy flag.
+
 \label{sec:technical-details}
 
 \subsection{Matrix differential equations and ordinary points}
@@ -557,10 +578,55 @@ differentiation and not a regression fit for the solution.  It applies equally t
 algebraic, and user-supplied analytic
 matrix evaluators, provided the sampling circle lies in their common analytic domain.
 
-For rational matrices, direct series division can later be supplied as an optional
-coefficient generator.  Equation~\eqref{eq:cauchy-dft} remains the general default and a
-common validation route.  The truncation and Fourier-aliasing error is monitored by a second
-transport with higher Taylor order and more Cauchy samples.
+General analytic matrices use the Acb discrete Fourier transform in Eq.~\eqref{eq:cauchy-dft}. A second run with more samples and a higher order checks aliasing and truncation. For exact rational matrices with higher poles, ordinary transport can group terms by row and denominator and divide the series factor by factor. This does not change singularity classification.
+
+\textbf{Finite history and local reuse.} For a term $R P'/P$, write $P(c+s)=\sum_{j=0}^d p_j s^j$ with $p_0\ne0$. Setting $U=RY/P$ gives
+\begin{equation}
+ U_n=\frac{R Y_n-\sum_{j=1}^{\min(d,n)}p_j U_{n-j}}{p_0},
+ \qquad [P'U]_n=\sum_{j=1}^{\min(d,n+1)}j p_j U_{n+1-j}.
+ \label{eq:letter-history}
+\end{equation}
+Equation~\eqref{eq:letter-history} requires only the last $d$ auxiliary coefficients, one for a linear factor. Denominators of rational letters enter with the opposite sign. At a regular singularity, first separate the residue and apply the recurrence to each log layer of the regular part, retaining the resonance checks.
+
+For a Python \texttt{PartialFractionSystem}, reuse the numerical expansion at one ordinary center as follows:
+\begin{verbatim}
+patch = system.taylor_patch(center, y0)
+low = patch.evaluate(points, order=40)
+high = patch.evaluate(points, order=64)
+other = patch.evaluate(other_points, order=64)
+\end{verbatim}
+Supply absolute coordinates strictly inside the disk bounded by the nearest pole. The second call adds only orders 41 through 64. The third needs no new coefficients. Rebuild for a change of center, system, initial data, branch or precision. The returned midpoints of truncated values do not replace a primary versus reference transport check.
+
+\textbf{Ordinary points of dense rational systems.} For systems grouped by row denominators, the Python backend can perform exact long division, verify the denominator factors by multiplication and isolate their roots. Exact factors determine multiplicities. Local series division at each root gives the principal parts:
+\begin{equation}
+ A(x)=Q(x)+\sum_p\sum_{k=1}^{m_p}\frac{R_{p,k}}{(x-p)^k},
+ \qquad R_{p,k}=LB+\Delta R .
+ \label{eq:projected-parts}
+\end{equation}
+Double precision only nominates pivot rows and columns. After solving the cross system at higher precision, subtract the product of the actual point factors from the original coefficient balls. The largest residual modulus in each row bounds that row of $\Delta R$. The projection width includes the extra error channel and is not an exact rank. Coefficients of $Q$ may also be compressed. Poorly separated or distant poles and unfavorable cost estimates select factorwise division. A block with excessive residual uses its original matrix.
+
+Let $P_n$ denote the trial coefficient of order $n$. At center $c$, the factors augmented by the residual channel for one pole term in Eq.~\eqref{eq:projected-parts} give
+\begin{equation}
+ U_n^{(0)}=BP_n,\qquad
+ U_n^{(j)}=\frac{U_n^{(j-1)}-U_{n-1}^{(j)}}{c-p},\qquad 1\le j\le k .
+ \label{eq:projected-state}
+\end{equation}
+Negative indices give zero. Sum all $LU_n^{(k)}$ and the finite convolution with the shifted polynomial, divide by $n+1$, and take the midpoint of the resulting ball as $P_{n+1}$. All terms use the same trial solution. Solving separate systems and adding their solutions would lose the coupling.
+
+\textbf{Coefficient errors.} Feeding only trial values into Eq.~\eqref{eq:projected-state} does not discard uncertainty. For $E=Y-P$, initialize the error from the input balls. The local radii $d_{n+1}$ bound the new defect. Componentwise,
+\begin{equation}
+ \begin{gathered}
+ E'=AE+AP-P',\\
+ |E_{n+1}|\le d_{n+1}+\frac{1}{n+1}\sum_{j=0}^n |A_j|\,|E_{n-j}| .
+ \end{gathered}
+ \label{eq:projected-error}
+\end{equation}
+Equation~\eqref{eq:projected-error} uses the uncompressed connection. Sum the contributions to each of the first two coefficients before taking absolute values to retain cancellations between poles. Let $m$ be the largest multiplicity and $\rho$ an upper bound on inverse pole distances. Summing bounds for the remaining pole and polynomial terms gives a matrix $C$ such that
+\begin{equation}
+ |A_{\ell+2}|\le C\binom{\ell+m-1}{m-1}\rho^\ell,\qquad \ell\ge0 .
+ \label{eq:projected-tail}
+\end{equation}
+The convolution in Eq.~\eqref{eq:projected-tail} uses $m$ cascaded geometric recurrences. Compilation and trial propagation add 128 and 64 guard bits, respectively. The error bounds use outward rounding in 80-bit ball arithmetic and are added back to each coefficient. Local balls exclude series truncation. With midpoint restarts, neither these balls nor the difference between orders bounds the error of the whole path.
 
 \subsubsection{Exact singularity inventory and infinity}
 \label{subsec:singularity-inventory}
@@ -1248,7 +1314,7 @@ upstream certificate, accepted leading power, all effective parameters, the inte
 power ranges, coefficient vectors, and independent residuals.
 
 The implementation initially enforces at least
-\texttt{fit\_extra\_order=2} powers above $m$.  If the independent residual is too large,
+\texttt{fit\_extra\_order=2} powers above $m$.  If either the residual or the coefficient change exceeds the tolerance,
 each round adds \texttt{fit\_order\_increment=2} production points and corresponding powers.
 Only those new points are solved; prior production values and the separately cached validation
 values are reused.  The default \texttt{fit\_max\_rounds=3} then fails closed at the unchanged
@@ -1350,8 +1416,8 @@ begins.
 \label{sec:user-interface}
 \label{subsec:public-interface}
 
-The user environment requires only Python 3.10 or later and
-\texttt{python-flint>=0.6}.  After publication the package can be installed from the package
+Install Python 3.10 or newer, SymPy 1.12 or newer and
+\texttt{python-flint>=0.9.0}.  After publication the package can be installed from the package
 index with
 \begin{verbatim}
 python -m pip install FlintNDE
@@ -1644,7 +1710,7 @@ transported to the common match point. \\
 \texttt{evaluate\_singular\_}\newline\texttt{target} & Parameters are an exact system, an
 ordinary \texttt{initial\_point} on the same branch, the transported \texttt{initial\_vector},
 and the singular \texttt{target\_point}; keyword-only \texttt{order=48},
-\texttt{target\_relative\_error=None} (precision scaled), and \texttt{sample\_exponents=(8,12,16,20,24)}. Combine matched terms of equal power and log degree in the original basis. Positive real powers vanish; finite limits are the log-free constant terms. Samples are diagnostic only. Power or log growth, pure oscillation and unresolved limits return \texttt{Infinity}, \texttt{Oscillatory} and \texttt{Indeterminate}, respectively. In refinement, a divergent term must contribute at most $\varepsilon^{0.9}$ of the reference infinity norm at the match point and its coefficient magnitude must drop at least tenfold to count as zero. Like narrow balls containing zero, this is numerical evidence only. Nonfinite results have no relative difference and cannot pass an accuracy target. \\
+\texttt{target\_relative\_error=None} (precision scaled), and \texttt{sample\_exponents=(8,12,16,20,24)}. Combine matched terms of equal power and log degree in the original basis. Positive real powers vanish; finite limits are the log-free constant terms. Samples are diagnostic only. Power or log growth, pure oscillation and unresolved limits return \texttt{Infinity}, \texttt{Oscillatory} and \texttt{Indeterminate}, respectively. The solver retains small divergent terms whose coefficients shrink under refinement or whose balls contain zero. If other terms do not establish divergence, the limit is indeterminate. Nonfinite results have no relative difference and cannot pass an accuracy target. \\
 \texttt{planned\_path\_to\_json}; \texttt{planned\_path\_from\_json} & Serialization with
 keyword-only \texttt{digits=None} (the default follows the configured working-precision
 digit count; minimum 20) and restoration of a \texttt{PlannedPath}.  The
@@ -2201,14 +2267,10 @@ residues at equal poles are merged.  Batch files are parsed streaming: only the 
 read up front, each worker parses and discards its own tasks, and \texttt{-{}-workers}
 defaults to the batch field \texttt{parallelTaskCount}.
 
-Transport keeps the prefix mode only.  Because the primary and reference chains share
-precision and differ only in order, the first \texttt{primaryOrder}$+1$ coefficients of every
-reference-chain series equal the primary series, so one ragged recursion per step produces
-both chains; the output is bit-for-bit identical to two independent chains, and the
-relative-difference certification and \texttt{targetRelativeErrorMet} still execute.  The
-residue kernel is selected by \texttt{-{}-residues}: \texttt{auto} chooses the sparse kernel
-when the residue density is at most $0.25$ and the dense kernel otherwise.  The three
-kernels agree bit for bit; the \texttt{flintndeEngine} metadata records the requested and
+On the first step both orders start from the same data. The lower order uses a
+prefix of the longer series. On later steps each chain starts from its own midpoint
+and computes coefficients through its own order. The residue kernel is selected by \texttt{-{}-residues}: \texttt{auto} chooses the sparse kernel
+when the residue density is at most $0.25$ and the dense kernel otherwise.  The \texttt{flintndeEngine} metadata records the requested and
 effective kernel per request and per segment.
 
 The Wolfram direct entry
@@ -2246,7 +2308,7 @@ problems.
 
 \section{Software status and outlook}
 
-The development release depends only on python-flint>=0.6 and sympy>=1.12 and contains the general Cauchy--DFT
+The development release depends only on python-flint>=0.9.0 and sympy>=1.12 and contains the general Cauchy--DFT
 ordinary-point backend, exact or precision-threshold-gated power--log bases, exact
 $\{a,b,C\}$ singular boundary initialization, exact Lee--Moser projector balances,
 certified decoupled exponential sectors, start-only simple-spectrum formal asymptotics with

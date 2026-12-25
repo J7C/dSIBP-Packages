@@ -24,6 +24,8 @@ from typing import Any
 import sympy as sp
 from flint import acb, acb_mat, arb, fmpq
 
+from .systems import _pole_solution
+from .transport import evaluate_vector_series
 from .core import (
     acb_midpoint_matrix,
     column_vector,
@@ -435,34 +437,6 @@ class FlintRegulatorRationalSystem:
         return result
 
 
-def vector_taylor_coefficients(
-    matrix_coefficients: list[acb_mat],
-    initial_vector: acb_mat,
-) -> list[acb_mat]:
-    """按 ``Y'=A Y`` 递推一个当前解向量，不构造 fundamental matrix。"""
-
-    if initial_vector.ncols() != 1:
-        raise ValueError("initial value must be a column vector")
-    coefficients = [acb_mat(initial_vector)]
-    for degree in range(len(matrix_coefficients)):
-        total = acb_mat(initial_vector.nrows(), 1)
-        for matrix_degree in range(degree + 1):
-            total += matrix_coefficients[matrix_degree] * coefficients[degree - matrix_degree]
-        coefficients.append(total / acb(degree + 1))
-    return coefficients
-
-
-def evaluate_vector_series(coefficients: list[acb_mat], delta: acb) -> acb_mat:
-    """用 Horner 法计算列向量 Taylor 级数。"""
-
-    if not coefficients:
-        raise ValueError("Taylor coefficient list must not be empty")
-    value = acb_mat(coefficients[0].nrows(), 1)
-    for coefficient in reversed(coefficients):
-        value = value * delta + coefficient
-    return value
-
-
 def transport_one_step(
     system: FlintPoleResidueSystem,
     initial_vector: acb_mat,
@@ -473,8 +447,12 @@ def transport_one_step(
     """用指定阶数完成一段普通点 Taylor 输运并返回墙钟时间。"""
 
     start_clock = time.perf_counter()
-    matrix_coefficients = system.taylor_matrix_coefficients(start, order)
-    vector_coefficients = vector_taylor_coefficients(matrix_coefficients, initial_vector)
+    if order <= 0 or initial_vector.ncols() != 1 or initial_vector.nrows() != system.dimension:
+        raise ValueError("expected a positive order and one initial column of system dimension")
+    offsets = [pole - start for pole in system.poles]
+    if any(offset.contains(0) for offset in offsets):
+        raise ZeroDivisionError(f"{system.request_id}: Taylor center overlaps a pole")
+    vector_coefficients = _pole_solution(initial_vector, order, offsets, system.residues, (system.constant,))
     result = evaluate_vector_series(vector_coefficients, target - start)
     return result, time.perf_counter() - start_clock
 

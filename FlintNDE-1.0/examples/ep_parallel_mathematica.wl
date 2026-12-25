@@ -10,16 +10,16 @@ exampleDirectory = DirectoryName[$InputFileName];
 (* 发布布局直接取上级目录；发展仓布局取 versions/ 下版本号最大的当前版本目录。 *)
 packageRoot = ExpandFileName[FileNameJoin[{exampleDirectory, ".."}]];
 If[! DirectoryQ[FileNameJoin[{packageRoot, "flintnde"}]],
-  versionDirs =
-    FileNames["FlintNDE-*", FileNameJoin[{packageRoot, "versions"}]];
-  If[Length[versionDirs] == 0,
-    Print["no versions/FlintNDE-* directory beside examples/"];
-    Abort[]
-  ];
-  versionKey[name_] := ToExpression /@ StringSplit[
-    StringDrop[name, StringLength["FlintNDE-"]], "."];
-  packageRoot = ExpandFileName[Last[SortBy[versionDirs, versionKey]]]
+  versionDirs = Select[FileNames["FlintNDE-*", FileNameJoin[{packageRoot, "versions"}]],
+    DirectoryQ[#] && StringMatchQ[FileNameTake[#],
+      RegularExpression["FlintNDE-[0-9]+(\\.[0-9]+)*"]] &];
+  If[versionDirs === {}, Print["No FlintNDE version directory"]; Abort[]];
+  versionKey[path_] := FromDigits /@ StringSplit[
+    StringDrop[FileNameTake[path], StringLength["FlintNDE-"]], "."];
+  width = Max[Length /@ (versionKey /@ versionDirs)];
+  packageRoot = ExpandFileName[Last[SortBy[versionDirs, PadRight[versionKey[#], width] &]]]
 ];
+Print["FlintNDE directory: ", packageRoot];
 versionDirectory = packageRoot;
 runtimeDirectory = FileNameJoin[{exampleDirectory, "results_temp"}];
 PrependTo[$Path, versionDirectory];

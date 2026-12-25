@@ -709,7 +709,7 @@ def _letters_to_system(
         terms = merged.setdefault(pole, [])
         # 先保留各项的 active 支撑，避免相加后掩盖不同的单位直积。
         for contribution in _tensor_contributions_of(record["contributions"]):
-            terms.append(tensor_system.residue_entries((contribution,)))
+            terms.append(tensor_system.contribution_entries(contribution))
     partition = tuple(
         (sector.first_global_index, sector.dimension) for sector in tensor_system.sectors
     )
@@ -730,12 +730,19 @@ def _rational_system(
 ) -> Any:
     """重建正则奇点边界的一般 Q(i)(t) 系统。"""
 
-    from flintnde import RationalMatrixSystem, rational_function
+    from flintnde import RationalMatrixSystem, gaussian_rational, rational_function
 
-    matrix = tuple(
-        tuple(rational_function(entry["numerator"], entry["denominator"]) for entry in row)
-        for row in boundary["matrix"]
-    )
+    # 仅在这次边界装配内复用完全相同的精确记录，不缓存依赖工作精度的球。
+    reduced = {}
+
+    def entry_of(entry):
+        key = (tuple(map(gaussian_rational, entry["numerator"])),
+               tuple(map(gaussian_rational, entry["denominator"])))
+        if key not in reduced:
+            reduced[key] = rational_function(*key)
+        return reduced[key]
+
+    matrix = tuple(tuple(entry_of(entry) for entry in row) for row in boundary["matrix"])
     return RationalMatrixSystem(
         matrix, variable_name=boundary["variable"], name=name, block_partition=block_partition,
     )
@@ -837,16 +844,12 @@ def _initial_vectors(
                 boundary["letters"], dimension, tensor_system,
                 data["masterDigest"] + "-boundary-letters",
             )
-            if launch_fast is not None:
-                from dataclasses import replace
-                poles = tuple(item.location for item in system.singularity_inventory().finite if item.location is not None)
-                launch_fast = replace(launch_fast, poles=poles)
-                if not numerical:
-                    # exact 路线在建路径前就把 letters 挂上系统：路径预检直接走
-                    # 快速局部提取，并与生产链共用同一系统对象，奇点清单/局部
-                    # 系统/manifest 缓存跨预检-生产命中。数值 Frobenius 路线需要
-                    # 完整解析系数提取，不得挂 letters。
-                    launch_system = replace(system, polynomial_letters=launch_fast)
+            from dataclasses import replace
+            poles = tuple(item.location for item in system.singularity_inventory().finite if item.location is not None)
+            launch_fast = replace(launch_fast, poles=poles)
+            if not numerical:
+                # 仅精确路线在预检与输运间共享字母；数值 Frobenius 需要完整解析系数。
+                launch_system = replace(system, polynomial_letters=launch_fast)
         launch_path = build_adaptive_path(
             launch_system, NamedPoint("madstree_boundary", start), NamedPoint("madstree_anchor", target),
             path_name="madstree_boundary_to_anchor", max_step_over_radius=0.45,
@@ -914,6 +917,20 @@ def _point_assignments(plan: Any, points: list[Any], user_indices: list[int]) ->
         int(item["user_point_index"]): item for item in plan.sample_assignments
         if item["user_point_index"] is not None
     }
+    # 沿跨度较大的轴筛选，避免纯虚路径退化为每点遍历所有节点。
+    from bisect import bisect_left, bisect_right
+    from operator import attrgetter
+
+    nodes = plan.nodes
+    def span(axis):
+        coordinates = [axis(node).mid() for node in nodes]
+        return max(coordinates) - min(coordinates)
+
+    axis = max((attrgetter("real"), attrgetter("imag")), key=span)
+    projected = [axis(node) for node in nodes]
+    ordered = sorted(range(len(nodes)), key=lambda i: projected[i].mid())
+    centers = [projected[i].mid() for i in ordered]
+    margin = max(value.rad() for value in projected)
     assignments = []
     for local_index, (point, user_index) in enumerate(zip(points, user_indices)):
         if local_index in sample_by_index:
@@ -924,12 +941,15 @@ def _point_assignments(plan: Any, points: list[Any], user_indices: list[int]) ->
                 "segmentIndex": int(sample["segment_index"]),
             })
             continue
-        nodes = [index for index, node in enumerate(plan.nodes) if abs(node - point).contains(0)]
-        if not nodes:
+        coordinate = axis(point)
+        lo = bisect_left(centers, (coordinate - margin).lower())
+        hi = bisect_right(centers, (coordinate + margin).upper())
+        node_index = max((i for i in ordered[lo:hi] if abs(nodes[i] - point).contains(0)), default=None)
+        if node_index is None:
             raise ValueError(f"user point {user_index} has no FlintNDE value assignment")
         assignments.append({
             "userIndex": user_index, "localPointIndex": local_index,
-            "source": "node_snapshot", "nodeIndex": nodes[-1], "segmentIndex": None,
+            "source": "node_snapshot", "nodeIndex": node_index, "segmentIndex": None,
         })
     return assignments
 

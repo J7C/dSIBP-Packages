@@ -13,10 +13,11 @@
 from __future__ import annotations
 
 import math
+from collections import deque
 from dataclasses import dataclass
 from typing import Callable
 
-from flint import acb, acb_mat, arb
+from flint import acb, acb_mat, arb, ctx
 
 
 MatrixFunction = Callable[[acb], acb_mat]
@@ -75,7 +76,7 @@ class AnalyticMatrixSystem:
 
         if not self.singularities:
             raise ValueError(f"{self.name}: no singularities declared for automatic radius control")
-        return min((abs(point - singularity) for singularity in self.singularities), key=lambda x: float(x.mid()))
+        return min((abs(point - singularity) for singularity in self.singularities), key=lambda x: x.lower())
 
     def taylor_matrix_coefficients(
         self,
@@ -105,16 +106,46 @@ class AnalyticMatrixSystem:
             samples = [self._sparse_samples(point) for point in sample_points]
         else:
             samples = [self.evaluate(point) for point in sample_points]
-        coefficients: list[acb_mat] = []
-        denominator = acb(count)
+        # 正向 DFT 的负指数与采样圆正向参数配对，保留 Acb 半径。
+        coefficients = [acb_mat(self.dimension, self.dimension) for _ in range(order)]
+        positions = (dict.fromkeys(self.sparsity_mask) if self.sparsity_mask is not None
+                     else ((i, j) for i in range(self.dimension) for j in range(self.dimension)))
+        for position in positions:
+            spectrum = acb.dft(sample[position] for sample in samples)
+            for coefficient, value in zip(coefficients, spectrum):
+                coefficient[position] = value
         radius_power = acb(1)
         for degree in range(order):
-            total = acb_mat(self.dimension, self.dimension)
-            for root, sample in zip(roots, samples):
-                total += sample * (root ** (-degree))
-            coefficients.append(total / denominator / radius_power)
+            coefficients[degree] = coefficients[degree] / count / radius_power
             radius_power *= radius
         return coefficients
+
+
+def _pole_coefficient_stream(initial_vector, offsets, residues, polynomial):
+    """偏移取极点减中心；同一极点的多项留数也可分别贡献。"""
+    dimension = initial_vector.nrows()
+    states = [
+        acb_mat(dimension, initial_vector.ncols()) for _ in offsets
+    ]
+    # 只有严格零矩阵可删；球包含零不等价于恒零。
+    zero = acb_mat(dimension, dimension)
+    active = [(k, p) for k, p in enumerate(polynomial) if not (p == zero)]
+    solution = deque([acb_mat(initial_vector)], maxlen=active[-1][0] + 1 if active else 1)
+    degree = 0
+    yield solution[0]
+    while True:
+        current = solution[-1]
+        total = acb_mat(dimension, initial_vector.ncols())
+        for power, matrix in active:
+            if power > degree:
+                break
+            total += matrix * solution[-1 - power]
+        for index, offset in enumerate(offsets):
+            states[index] = (states[index] - current) / offset
+            total += residues[index] * states[index]
+        solution.append(total / acb(degree + 1))
+        degree += 1
+        yield solution[-1]
 
 
 @dataclass(frozen=True)
@@ -147,15 +178,15 @@ class PartialFractionSystem:
                 raise ValueError(
                     f"{self.name}: polynomial coefficient {degree} dimension mismatch"
                 )
-        seen: list[str] = []
-        from .core import retained_serialization_digits
-
-        digits = retained_serialization_digits()
-        for pole in self.poles:
-            key = pole.str(digits)
-            if key in seen:
-                raise ValueError(f"{self.name}: duplicate pole at {key}; merge residues first")
-            seen.append(key)
+        for i, pole in enumerate(self.poles):
+            if not pole.is_finite():
+                raise ValueError(f"{self.name}: non-finite pole")
+            for other in self.poles[:i]:
+                if pole.overlaps(other):
+                    raise ValueError(
+                        f"{self.name}: duplicate pole or overlapping pole intervals; "
+                        "merge identical residues or rebuild at higher working precision"
+                    )
 
     @property
     def dimension(self) -> int:
@@ -175,6 +206,8 @@ class PartialFractionSystem:
     ) -> list[acb_mat]:
         """用二项式公式生成 ``P(center+s)`` 的前 ``order`` 个系数。"""
 
+        if order == 1 and not self.polynomial_coefficients:
+            return [acb_mat(self.constant)]
         coefficients = (self.constant, *self.polynomial_coefficients)
         shifted = [acb_mat(self.dimension, self.dimension) for _ in range(order)]
         for source_degree, matrix in enumerate(coefficients):
@@ -201,7 +234,7 @@ class PartialFractionSystem:
     def nearest_singularity_distance(self, point: acb) -> arb:
         if not self.poles:
             raise ValueError(f"{self.name}: no poles declared for automatic radius control")
-        return min((abs(point - pole) for pole in self.poles), key=lambda x: float(x.mid()))
+        return min((abs(point - pole) for pole in self.poles), key=lambda x: x.lower())
 
     def solution_taylor_coefficients(
         self,
@@ -221,33 +254,24 @@ class PartialFractionSystem:
             raise ValueError("Taylor order must be positive")
         if initial_vector.nrows() != self.dimension or initial_vector.ncols() < 1:
             raise ValueError(f"{self.name}: initial vector dimension mismatch")
-        solution = [acb_mat(initial_vector)]
-        states = [
-            acb_mat(self.dimension, initial_vector.ncols()) for _ in self.poles
-        ]
-        # 与几何级数展开一致取 offset=p_j-center；u_j[n]=(c[n]-u_j[n-1])/(center-p_j)
-        # 的负号由 u_j=-s_j 吸收，递推贡献仍为 +R_j·u_j[n]
+        stream = self._coefficient_stream(center, initial_vector, order)
+        return [next(stream) for _ in range(order + 1)]
+
+    def taylor_patch(self, center: acb, initial_vector: acb_mat):
+        """绑定中心、精度和初值，后续增阶或换网格不重新生成前缀。"""
+        return TaylorPatch(self, center, initial_vector)
+
+    def _coefficient_stream(self, center, initial_vector, limit=None):
         offsets = [pole - center for pole in self.poles]
         for offset in offsets:
             if offset.contains(0):
                 raise ValueError(
                     f"{self.name}: expansion center coincides with a pole; use local singular data"
                 )
-        polynomial = self._shifted_polynomial_coefficients(center, order)
-        for degree in range(order):
-            current = solution[degree]
-            total = acb_mat(self.dimension, initial_vector.ncols())
-            for polynomial_degree in range(
-                min(degree, len(polynomial) - 1) + 1
-            ):
-                total += polynomial[polynomial_degree] * solution[
-                    degree - polynomial_degree
-                ]
-            for index, offset in enumerate(offsets):
-                states[index] = (states[index] - current) / offset
-                total += self.residues[index] * states[index]
-            solution.append(total / acb(degree + 1))
-        return solution
+        polynomial = self._shifted_polynomial_coefficients(
+            center, min(limit, self.polynomial_degree + 1) if limit else self.polynomial_degree + 1
+        )
+        return _pole_coefficient_stream(initial_vector, offsets, self.residues, polynomial)
 
     def taylor_matrix_coefficients(
         self,
@@ -277,3 +301,37 @@ class PartialFractionSystem:
                 coefficients[degree] -= residue * power
                 power /= offset
         return coefficients
+
+
+class TaylorPatch:
+    """局部普通解；仅复用本次初值与分支，求值本身不提供截断认证。"""
+
+    def __init__(self, system, center, initial_vector):
+        if initial_vector.nrows() != system.dimension or initial_vector.ncols() < 1:
+            raise ValueError("Taylor patch initial vector dimension mismatch")
+        self._precision = ctx.prec
+        self._center = acb(center)
+        self._radius = min((abs(p - self._center).lower() for p in system.poles), default=None)
+        # 矩阵可原地改写，跨请求增阶时不能混进调用方随后修改的留数。
+        snapshot = PartialFractionSystem(system.constant, tuple(map(acb_mat, system.residues)),
+                                         system.poles, system.polynomial_coefficients, system.name)
+        self._stream = snapshot._coefficient_stream(self._center, acb_mat(initial_vector))
+        self._coefficients = [next(self._stream)]
+
+    @property
+    def order(self):
+        return len(self._coefficients) - 1
+
+    def evaluate(self, points, order):
+        """仅在普通收敛圆内求值，按输入顺序返回矩阵，升阶时保留已有辅助态。"""
+        from .transport import evaluate_vector_series_many
+
+        if ctx.prec != self._precision or not isinstance(order, int) or order < 1:
+            raise ValueError("invalid Taylor patch precision or order")
+        deltas = [point - self._center for point in points]
+        if any(not d.is_finite() or (self._radius is not None and not abs(d) < self._radius)
+               for d in deltas):
+            raise ValueError("Taylor patch point outside convergence disk")
+        while self.order < order:
+            self._coefficients.append(next(self._stream))
+        return evaluate_vector_series_many(self._coefficients[:order + 1], deltas)[0]

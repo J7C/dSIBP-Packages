@@ -22,6 +22,9 @@
 \title{FlintNDE：矩阵微分方程的高精度局部级数输运}
 \date{2026-10-27 草稿}
 
+\numberwithin{equation}{section}
+\numberwithin{figure}{section}
+\numberwithin{table}{section}
 \begin{document}
 \maketitle
 
@@ -37,6 +40,7 @@ Frobenius 与对数分析、精确的 Lee--Moser 投影平衡、经过认证的�
 使用的形式指数级数，并给出固定五阶的诊断量。分支型或代数型的形式约化、Stokes 矩阵以及一般的
 Levelt--Turrittin 问题保持拒绝（fail closed）。
 \end{abstract}
+\tableofcontents
 
 \section{引言}
 
@@ -231,7 +235,7 @@ AMFlow 误差估计、自动 $\eps$ 尺度、多余阶数、精度规则、支�
 \section{安装与依赖}
 \label{sec:installation}
 
-运行时只要求 Python~$\geq3.10$、\texttt{python-flint>=0.6} 和 \texttt{sympy>=1.12}。发布后从软件包
+运行时只要求 Python~$\geq3.10$、\texttt{python-flint>=0.9.0} 和 \texttt{sympy>=1.12}。发布后从软件包
 索引安装：
 \begin{verbatim}
 python -m pip install FlintNDE
@@ -388,9 +392,8 @@ $e^{-i\omega r_*}$ 已被式~\eqref{eq:qnm-u-transform} 吸收，剩下的 Frobe
 可以构造出射与入射分支；最近根间隙规则取 $q=3$，给出第一个普通点 $x\simeq74.20$。在请求的 38 阶下，
 出射/入射的五阶块比值约为 $2.9034\times10^{-3}$ 和 $3.1998\times10^{-3}$；在可用范围内，两个分支都还
 没到最小项。它们的局部向量与独立实现的标量二阶递推分别相符到 $3.3\times10^{-36}$ 和
-$9.4\times10^{-36}$；另在 $x=28$ 处比较，仍优于 $3\times10^{-18}$。起点更远会放大刚性指数分支之间的
-Cauchy--DFT 混叠，因此该例子取采样半径分数 $0.40$；此时主链与参考链的最大输运差为
-$3.75\times10^{-22}$。于是表格第一行在所展示的精化尺度上与零一致，而非零的偏移行则是反事实的边界失配。
+$9.4\times10^{-36}$；另在 $x=28$ 处比较，仍优于 $3\times10^{-18}$。普通段使用极点递推和按因子递推。八次输运中，
+38 阶与 55 阶结果的最大终点相对差为 $3.68\times10^{-22}$。于是表格第一行在所展示的精化尺度上与零一致，而非零的偏移行则是反事实的边界失配。
 这是形式/Gevrey 的无穷远展开，不是收敛的 Frobenius 圆盘。该例子只检验径向连接问题，不引入任何积分族
 假定。
 
@@ -406,6 +409,18 @@ $|u^-_o|\simeq2.8\times10^{12}$，因此沿链注入的截断误差会被剩余�
 
 
 \section{技术细节}
+
+\subsection{路径复用与精度检查}
+有理矩阵的路径文件记录约分后的方程、变量与坐标变换的摘要。改变方程或读取缺少摘要的旧文件时，请重新规划路径。
+Python 的 \texttt{relative\_difference\_inf} 给出终点的双阶差异。
+\texttt{max\_output\_difference} 和 \texttt{worst\_output} 给出所有请求点中最大的差异及其位置。
+程序在每步取中点前记录局部相对半径，最大值见 \texttt{max\_local\_relative\_radius}。
+精度标志汇总这些检查。两种截断可能遗漏同一个高阶项。对敏感问题可提高阶数、缩短步长再算一次。
+
+Laurent 拟合在独立点上检验函数值，再去掉最后一个拟合点重复插值。
+\texttt{coefficient\_changes} 记录各个目标系数的变化。程序同时检查验证残差和
+$|c_N-c_{N-1}|/\max(1,|c_N|)$。若候选点用尽后仍未达标，程序返回当前系数并将精度标志设为假。
+
 \label{sec:technical-details}
 
 \subsection{矩阵微分方程与普通点}
@@ -447,9 +462,55 @@ $|u^-_o|\simeq2.8\times10^{12}$，因此沿链注入的截断误差会被剩余�
 这是从数值矩阵取值重建系数，既不是符号求导，也不是对解做回归拟合。只要采样圆落在它们的公共解析域内，
 它对有理矩阵、代数矩阵和用户提供的解析矩阵求值器同样适用。
 
-对有理矩阵，以后也可以把直接级数除法作为可选的系数生成器。式~\eqref{eq:cauchy-dft} 仍是一般的缺省做法，
-也是常用的校验路线。截断与 Fourier 混叠误差由第二条输运监控：后者使用更高的 Taylor 阶数和更多的 Cauchy
-采样点。
+一般解析矩阵按式~\eqref{eq:cauchy-dft} 使用 Acb 离散 Fourier 变换。提高阶数和采样数复算，检查截断和混叠误差。若精确有理矩阵含高阶极点，普通段可按行合并同分母项，再逐因子做级数除法。这不改变奇点分类。
+
+\textbf{有限历史与局部复用。} 对一项 $R P'/P$，记 $P(c+s)=\sum_{j=0}^d p_j s^j$，其中 $p_0\ne0$。令 $U=RY/P$，则
+\begin{equation}
+ U_n=\frac{R Y_n-\sum_{j=1}^{\min(d,n)}p_j U_{n-j}}{p_0},
+ \qquad [P'U]_n=\sum_{j=1}^{\min(d,n+1)}j p_j U_{n+1-j}.
+ \label{eq:letter-history}
+\end{equation}
+式~\eqref{eq:letter-history} 只需最近 $d$ 个辅助系数。一次因子只需一个；有理字母的分母项取负号。正则奇点先分离留数，再对解析部分按对数层递推，保留共振相容性检验。
+
+在 Python 中，若 \texttt{system} 是 \texttt{PartialFractionSystem}，可在同一普通点重复使用数值级数：
+\begin{verbatim}
+patch = system.taylor_patch(center, y0)
+low = patch.evaluate(points, order=40)
+high = patch.evaluate(points, order=64)
+other = patch.evaluate(other_points, order=64)
+\end{verbatim}
+输入点是绝对坐标，必须严格位于最近极点限定的开圆盘内。第二次求值只补第 41 至 64 阶，第三次不再递推。改变中心、系统、初值、分支或工作精度时须重建。返回的是截断值的中点，不能替代路径输运的主阶与参考阶比较。
+
+\textbf{稠密有理系统的普通点递推。} 对按行分母组织的系统，Python 后端可先精确长除并回乘核对分母因子，再隔离各因子的根。重数由精确分解决定，主部系数由根处的局部级数相除得到：
+\begin{equation}
+ A(x)=Q(x)+\sum_p\sum_{k=1}^{m_p}\frac{R_{p,k}}{(x-p)^k},
+ \qquad R_{p,k}=LB+\Delta R .
+ \label{eq:projected-parts}
+\end{equation}
+双精度消元只选择候选行列。用保护精度求交叉分解后，以原系数球减去实际点因子的乘积，并按行用最大残差模外包 $\Delta R$。额外的误差通道计入投影宽度，因此宽度不等于精确秩。多项式 $Q$ 的各系数也可压缩。极点过近、过远或压缩不合算时，保留逐因子除法；残差过大的块直接使用原矩阵。
+
+设 $P_n$ 为试解的第 $n$ 阶系数。在中心 $c$ 处，对式~\eqref{eq:projected-parts} 的一个极点项，含残差通道的因子按下式递推：
+\begin{equation}
+ U_n^{(0)}=BP_n,\qquad
+ U_n^{(j)}=\frac{U_n^{(j-1)}-U_{n-1}^{(j)}}{c-p},\qquad 1\le j\le k .
+ \label{eq:projected-state}
+\end{equation}
+负阶状态为零。把所有 $LU_n^{(k)}$ 与平移后多项式的有限卷积相加，除以 $n+1$，取所得球的中点为 $P_{n+1}$。所有项使用同一试解，不能先独立求解再相加。
+
+\textbf{系数误差。} 只把试解反馈给式~\eqref{eq:projected-state}，并非丢弃半径。令 $E=Y-P$，由初值球给出初始误差，以局部球的半径 $d_{n+1}$ 包住本步缺陷。按分量有
+\begin{equation}
+ \begin{gathered}
+ E'=AE+AP-P',\\
+ |E_{n+1}|\le d_{n+1}+\frac{1}{n+1}\sum_{j=0}^n |A_j|\,|E_{n-j}| .
+ \end{gathered}
+ \label{eq:projected-error}
+\end{equation}
+式~\eqref{eq:projected-error} 使用未压缩的连接。前两阶先合并各项再取模，以保留极点间的相消。令 $m$ 为最大极点重数，$\rho$ 为逆极点距离的上界。逐项累加极点与多项式的余阶上界得到矩阵 $C$，使
+\begin{equation}
+ |A_{\ell+2}|\le C\binom{\ell+m-1}{m-1}\rho^\ell,\qquad \ell\ge0 .
+ \label{eq:projected-tail}
+\end{equation}
+式~\eqref{eq:projected-tail} 的卷积只需串联 $m$ 个几何递推。编译和试解分别增加 128 和 64 个保护位；误差上界以 80 位二进制球算术向外取界，再加回各阶系数。局部系数球不含级数截断误差；段间以中点重启时，它们与双阶差都不能作为全路径误差界。
 
 \subsubsection{精确奇点清单与无穷远点}
 \label{subsec:singularity-inventory}
@@ -1071,7 +1132,7 @@ $\{a,b,C\}$ 协议；每个调节参数采样在输运开始前都复用同一�
 \label{sec:user-interface}
 \label{subsec:public-interface}
 
-用户环境只需要 Python 3.10 或更新版本，以及 \texttt{python-flint>=0.6}。发布后可以从软件包索引安装
+依赖为 Python 3.10 及以上、SymPy 1.12 及以上和 \texttt{python-flint>=0.9.0}。发布后可以从软件包索引安装
 \begin{verbatim}
 python -m pip install FlintNDE
 \end{verbatim}
@@ -1309,7 +1370,7 @@ $|\Delta z|/R\leq\texttt{max\_step\_over\_radius}$。可衔接的内部极点给
 \texttt{evaluate\_singular\_}\newline\texttt{target} & 参数为精确系统、同一分支上的普通
 \texttt{initial\_point}、输运后的 \texttt{initial\_vector} 和奇点 \texttt{target\_point}；仅限关键字的
 \texttt{order=48}、\texttt{target\_relative\_error=None}（随精度设定）和
-\texttt{sample\_exponents=(8,12,16,20,24)}。匹配后在原基合并同幂同对数项，正实部幂趋零，有限值取零幂无对数项。采样仅作诊断。幂或对数发散、纯振荡、未定分别返回 \texttt{Infinity}、\texttt{Oscillatory}、\texttt{Indeterminate}。双阶判零要求主阶发散项在匹配点的模除以参考向量无穷范数不超过目标误差的 $0.9$ 次幂，且参考系数模不超过主阶的十分之一。此判据与窄含零球均非恒等证明。非有限值的相对差未定义，不能通过精度检查。\\
+\texttt{sample\_exponents=(8,12,16,20,24)}。匹配后在原基合并同幂同对数项，正实部幂趋零，有限值取零幂无对数项。采样仅作诊断。幂或对数发散、纯振荡、未定分别返回 \texttt{Infinity}、\texttt{Oscillatory}、\texttt{Indeterminate}。微小发散系数随阶数缩小或其球包含零时，程序保留该项。若其他项不能确定发散，分类为未定。非有限值的相对差未定义，不能通过精度检查。\\
 \texttt{planned\_path\_to\_json}; \texttt{planned\_path\_from\_json} & 序列化使用仅限关键字的
 \texttt{digits=None}（缺省跟随配置的工作精度位数；下限 20），并恢复 \texttt{PlannedPath}。执行器按当前系统的极点校验记录，不得重新
 运行规划器；给出 \texttt{system} 时，极点编号和坐标必须一致。\\
@@ -1744,11 +1805,9 @@ $n_{\min}$ 下，第一轮恰好需要 $q-n_{\min}+1$ 个生产候选；容量�
 留数会被合并。批处理文件采用流式解析：只预先读取文件头，每个工作进程解析并丢弃自己的任务；
 \texttt{-{}-workers} 缺省取批处理字段 \texttt{parallel\allowbreak Task\allowbreak Count}。
 
-输运只保留前缀模式。由于主链与参考链共享精度、只在阶数上不同，每条参考链级数的前
-\texttt{primaryOrder}$+1$ 个系数与主级数相同，因此每步一次不整齐的递推就能同时产出两条链；输出与两条
-独立链逐位一致，相对差认证和 \texttt{targetRelativeErrorMet} 仍照常执行。留数内核由
-\texttt{-{}-residues} 选择：\texttt{auto} 在留数密度不超过 $0.25$ 时用稀疏内核，否则用稠密内核。三种
-内核逐位一致；\texttt{flintndeEngine} 元数据按请求和按段记录所请求的与实际生效的内核。
+首步两链共用初值，主阶解取自参考级数的前缀。后续步从各自的中点出发，分别递推到主阶和参考阶。
+留数内核由
+\texttt{-{}-residues} 选择：\texttt{auto} 在留数密度不超过 $0.25$ 时用稀疏内核，否则用稠密内核。\texttt{flintndeEngine} 元数据按请求和按段记录所请求的与实际生效的内核。
 
 Wolfram 直接入口
 \texttt{FlintNDE}\allowbreak\texttt{Engine}\allowbreak\texttt{Evaluate}\allowbreak\texttt{EpBatch}
@@ -1779,7 +1838,7 @@ Wolfram 直接入口
 
 \section{软件现状与展望}
 
-当前开发版只依赖 python-flint>=0.6 和 sympy>=1.12，包含通用的 Cauchy--DFT 普通点后端、精确或按精度
+当前开发版只依赖 python-flint>=0.9.0 和 sympy>=1.12，包含通用的 Cauchy--DFT 普通点后端、精确或按精度
 阈值门禁的幂--对数基、精确的 $\{a,b,C\}$ 奇点边界初始化、精确的 Lee--Moser 投影平衡、经过认证的解耦
 指数扇区、只在起点的简单谱形式渐近及其固定阶五阶诊断、可由用户覆盖的调节参数重建、
 第~\ref{subsec:engine}~节的独立 C$^{++}$ 引擎及其 Wolfram 直接入口、单元测试，以及二维边界例子。

@@ -43,7 +43,7 @@ from .fuchsian import (
     MoserBalanceTransformation,
     attempt_fuchsian_reduction,
 )
-from .letters import letter_regular_singular_system
+from .letters import _letter_local_system
 from .numeric_structure import (
     NumericalRegularSingularSystem,
     acb_from_numeric_record,
@@ -1167,19 +1167,12 @@ def build_letter_local_solution_basis(
     point: Any,
     series_order: int,
 ) -> LocalSolutionBasis:
-    """letter 级正则奇点局部基：标量 dLog 展开后乘留数矩阵。
-
-    dlog 结构保证局部极点至多一阶，无需 Fuchsian 降阶判定；局部矩阵由
-    ``letter_regular_singular_system`` 在 letter 层装配，谱门禁、共振/log 判定
-    与边界匹配复用与稠密路线完全相同的 exact Frobenius 引擎。
-    """
+    """由局部留数与多项式有限历史构造基，仍由 exact Frobenius 判定共振和对数。"""
 
     if series_order <= 0:
         raise ValueError("local solution series order must be positive")
     center = gaussian_rational(point)
-    local_system = letter_regular_singular_system(
-        letters, dimension, center, series_order
-    )
+    local_system = _letter_local_system(letters, dimension, center)
     frobenius_manifest = build_frobenius_manifest(local_system)
     basis = build_power_log_basis(
         local_system,

@@ -23,6 +23,8 @@ from typing import Any, Iterable
 import sympy as sp
 from flint import acb, acb_mat, acb_series, arb, fmpq
 
+from .systems import _pole_coefficient_stream
+from .transport import evaluate_vector_series
 from .core import (
     acb_midpoint_matrix,
     column_vector,
@@ -224,12 +226,33 @@ class FlintPoleResidueSystem:
             zero_pole_position=zero_positions[0],
         )
 
+    def _pole_offsets(self, center: acb) -> list[acb]:
+        offsets = [pole - center for pole in self.poles]
+        if any(offset.contains(0) for offset in offsets):
+            raise ZeroDivisionError(f"{self.request_id}: Taylor center overlaps a pole")
+        return offsets
+
+    def solution_taylor_coefficients(
+        self, center: acb, order: int, initial_vector: acb_mat
+    ) -> list[acb_mat]:
+        """在普通中心递推单列或多列解；每个留数只保存上一阶辅助态。"""
+
+        if order <= 0:
+            raise ValueError("solution order must be positive")
+        width = initial_vector.ncols()
+        if initial_vector.nrows() != self.dimension or width < 1:
+            raise ValueError(f"{self.request_id}: initial vector dimension mismatch")
+        stream = _pole_coefficient_stream(
+            initial_vector, self._pole_offsets(center), self.residues, (self.constant,)
+        )
+        return [next(stream) for _ in range(order + 1)]
+
     def taylor_matrix_coefficients(self, center: acb, solution_order: int) -> list[acb_mat]:
         """生成递推到 ``Y_solution_order`` 所需的 ``A_0..A_(order-1)``。"""
 
         if solution_order <= 0:
             raise ValueError("solution order must be positive")
-        inverse_offsets = [acb(1) / (center - pole) for pole in self.poles]
+        inverse_offsets = [-acb(1) / offset for offset in self._pole_offsets(center)]
         factors = list(inverse_offsets)
         coefficients: list[acb_mat] = []
         for degree in range(solution_order):
@@ -927,34 +950,6 @@ def _multiply_taylor_series_over_regulator(
     return result
 
 
-def vector_taylor_coefficients(
-    matrix_coefficients: list[acb_mat],
-    initial_vector: acb_mat,
-) -> list[acb_mat]:
-    """按 ``Y'=A Y`` 递推一个当前解向量，不构造 fundamental matrix。"""
-
-    if initial_vector.ncols() != 1:
-        raise ValueError("initial value must be a column vector")
-    coefficients = [acb_mat(initial_vector)]
-    for degree in range(len(matrix_coefficients)):
-        total = acb_mat(initial_vector.nrows(), 1)
-        for matrix_degree in range(degree + 1):
-            total += matrix_coefficients[matrix_degree] * coefficients[degree - matrix_degree]
-        coefficients.append(total / acb(degree + 1))
-    return coefficients
-
-
-def evaluate_vector_series(coefficients: list[acb_mat], delta: acb) -> acb_mat:
-    """用 Horner 法计算列向量 Taylor 级数。"""
-
-    if not coefficients:
-        raise ValueError("Taylor coefficient list must not be empty")
-    value = acb_mat(coefficients[0].nrows(), 1)
-    for coefficient in reversed(coefficients):
-        value = value * delta + coefficient
-    return value
-
-
 def transport_one_step(
     system: FlintPoleResidueSystem,
     initial_vector: acb_mat,
@@ -965,8 +960,11 @@ def transport_one_step(
     """用指定阶数完成一段普通点 Taylor 输运并返回墙钟时间。"""
 
     start_clock = time.perf_counter()
-    matrix_coefficients = system.taylor_matrix_coefficients(start, order)
-    vector_coefficients = vector_taylor_coefficients(matrix_coefficients, initial_vector)
+    if initial_vector.ncols() != 1:
+        raise ValueError("initial value must be a column vector")
+    if any((target - pole).contains(0) for pole in system.poles):
+        raise ZeroDivisionError(f"{system.request_id}: ordinary target overlaps a pole")
+    vector_coefficients = system.solution_taylor_coefficients(start, order, initial_vector)
     result = evaluate_vector_series(vector_coefficients, target - start)
     return result, time.perf_counter() - start_clock
 

@@ -316,6 +316,13 @@ class SectorHistory:
         return solution
 
 
+def _physical_series(initial, inverse, tail):
+    # 常数项直接取物理初值，避免往返换基给相消分量引入误差。
+    coefficients = [acb_mat(initial)]
+    coefficients.extend(inverse * term for term in tail)
+    return coefficients
+
+
 @dataclass(frozen=True)
 class VertexSectorSystem(PolynomialLetterSystem):
     recurrence_method = 'vertex_sector_recurrence'
@@ -394,7 +401,8 @@ class VertexSectorSystem(PolynomialLetterSystem):
         if self.eigen is not None:
             if _b4_blocks_enabled(initial_vector.ncols()) and self.eigen.source_pieces is not None:
                 return self._solution_taylor_coefficients_eigen_blocks(center, order, initial_vector)
-            return self._solution_taylor_coefficients_eigen(center, order, initial_vector)
+            return _physical_series(initial_vector, self.eigen.global_v_inverse,
+                                    self._eigen_tail(center, order, initial_vector))
         if order <= 0 or initial_vector.nrows() != self.dimension:
             raise ValueError('invalid vertex-sector Taylor order or vector dimension')
         columns = initial_vector.ncols()
@@ -445,14 +453,13 @@ class VertexSectorSystem(PolynomialLetterSystem):
             coefficients.append((right - coefficients[-1]*n) / ((n+1)*center))
         return coefficients
 
-    def _solution_taylor_coefficients_eigen(self, center, order, initial_vector):
+    def _eigen_tail(self, center, order, initial_vector):
         """ranked 普通段的分块本征基递推；括号 h_j 全部退化为对角元。
 
         实现思路：辅助态与右端在 V 本征坐标中推进（b' 已由蓝图一次性变换到
         全局分块本征基），h_j = shifted_p[j] - comb(rank,j)c^{rank-j} d 逐元为
         标量，h_0 的逆是对角元直接相除（含零球时按 0 除语义失败，与 inv()
-        一致）；逐阶每分量只剩 b'·c̃ 一次稠密乘，物理系数用 global_v_inverse
-        回原基，transport 层无需改动。
+        一致）；逐阶每分量只剩 b'·c̃ 一次稠密乘，仅产生本征基正阶项。
         """
         if order <= 0 or initial_vector.nrows() != self.dimension:
             raise ValueError('invalid vertex-sector Taylor order or vector dimension')
@@ -490,7 +497,6 @@ class VertexSectorSystem(PolynomialLetterSystem):
                                 eigen.transformed_source[(key, position)], deque(maxlen=degree+1)))
             prepared_sectors.append((offset, size, entries))
         current_eigen = eigen.global_v * acb_mat(initial_vector)
-        coefficients = [acb_mat(initial_vector)]
         for n in range(order):
             rows = [None] * dimension
             for offset, size, entries in prepared_sectors:
@@ -509,8 +515,7 @@ class VertexSectorSystem(PolynomialLetterSystem):
                     rows[offset+index] = row
             right = acb_mat(rows)
             current_eigen = (right - current_eigen*n) / ((n+1)*center)
-            coefficients.append(eigen.global_v_inverse * current_eigen)
-        return coefficients
+            yield current_eigen
 
     def _solution_taylor_coefficients_eigen_blocks(self, center, order, initial_vector):
         """ranked 普通段分块本征递推的 B4 支撑压缩版（多列向量用）。
@@ -649,9 +654,8 @@ class VertexAffineSystem(PartialFractionSystem):
         if self.eigen is not None:
             if _b4_blocks_enabled(initial_vector.ncols()) and self.eigen.source_pieces is not None:
                 return self._solution_taylor_coefficients_eigen_blocks(center, order, initial_vector)
-            if _stack_enabled() and self.affine_terms:
-                return self._solution_taylor_coefficients_eigen_stack(center, order, initial_vector)
-            return self._solution_taylor_coefficients_eigen(center, order, initial_vector)
+            return _physical_series(initial_vector, self.eigen.global_v_inverse,
+                                    self._eigen_tail(center, order, initial_vector))
         if order <= 0 or initial_vector.nrows() != self.dimension:
             raise ValueError('invalid vertex-affine Taylor order or vector dimension')
         columns, dimension = initial_vector.ncols(), self.dimension
@@ -680,13 +684,18 @@ class VertexAffineSystem(PartialFractionSystem):
             coefficients.append(acb_mat(rows) / (-(n+1)))
         return coefficients
 
-    def _solution_taylor_coefficients_eigen(self, center, order, initial_vector):
+    def _eigen_tail(self, center, order, initial_vector):
+        if _stack_enabled() and self.affine_terms:
+            return self._eigen_tail_stack(center, order, initial_vector)
+        return self._eigen_tail_dense(center, order, initial_vector)
+
+    def _eigen_tail_dense(self, center, order, initial_vector):
         """仿射能线路段的本征基递推；括号退化为标量 p0+p1·x−d。
 
         实现思路：action = diag(p1/bracket)·b' 与 scaled_inverse =
         diag((1/p1)/bracket) 按中心一次性准备（bracket 含零球时 0 除语义
         失败，与 inv() 一致），逐阶每分量只剩一次稠密乘与一次对角作用；
-        c̃ 全程在本征坐标推进，每阶用 global_v_inverse 回物理基。
+        c̃ 全程在本征坐标推进，仅产生正阶项。
         """
         if order <= 0 or initial_vector.nrows() != self.dimension:
             raise ValueError('invalid vertex-affine Taylor order or vector dimension')
@@ -711,7 +720,6 @@ class VertexAffineSystem(PartialFractionSystem):
                              p1_acb*p1_acb, _diagonal(inverse_scale)))
         states = [acb_mat(size, columns) for _offset, size, *_rest in prepared]
         current_eigen = eigen.global_v * acb_mat(initial_vector)
-        coefficients = [acb_mat(initial_vector)]
         for n in range(order):
             blocks = {}
             for index, (offset, size, action, p1_squared, scaled_inverse) in enumerate(prepared):
@@ -726,10 +734,9 @@ class VertexAffineSystem(PartialFractionSystem):
                     rows[offset+i] = row
             # (n+1)c_{n+1} = -Σ p1·w_n：整体符号来自顶点方程 J' = -Σ p1·W。
             current_eigen = acb_mat(rows) / (-(n+1))
-            coefficients.append(eigen.global_v_inverse * current_eigen)
-        return coefficients
+            yield current_eigen
 
-    def _solution_taylor_coefficients_eigen_stack(self, center, order, initial_vector):
+    def _eigen_tail_stack(self, center, order, initial_vector):
         """仿射能线段本征递推的垂直堆叠版（生产链单列主路径）。
 
         实现思路：各 component 的 action 垂直堆叠成 T×dim（T=Σsize），
@@ -765,7 +772,8 @@ class VertexAffineSystem(PartialFractionSystem):
             action_rows.extend((_diagonal(action_scale) * b_prime).table())
             state_scale.extend(scale*p1_squared for scale in inverse_scale)
         action = acb_mat(action_rows)
-        spans = sorted((offset, offset+size) for offset, size, *_rest in terms)
+        # 只有堆叠顺序本身等于物理行序，才可省去行选择矩阵。
+        spans = [(offset, offset+size) for offset, size, *_rest in terms]
         covered = (total == dimension and spans[0][0] == 0
                    and all(spans[index][1] == spans[index+1][0]
                            for index in range(len(spans)-1)))
@@ -781,7 +789,6 @@ class VertexAffineSystem(PartialFractionSystem):
             selector = acb_mat(selector_rows)
         state = acb_mat(total, columns)
         current_eigen = eigen.global_v * acb_mat(initial_vector)
-        coefficients = [acb_mat(initial_vector)]
         for n in range(order):
             # (n+1)c_{n+1} = -Σ p1·w_n：整体符号来自顶点方程 J' = -Σ p1·W；
             # state 已吸收 p1²，update 同时充当右端与新辅助态的源。
@@ -792,13 +799,12 @@ class VertexAffineSystem(PartialFractionSystem):
                     state[row, column] = update[row, column]*scale
             gathered = update if selector is None else selector * update
             current_eigen = gathered / (-(n+1))
-            coefficients.append(eigen.global_v_inverse * current_eigen)
-        return coefficients
+            yield current_eigen
 
     def _solution_taylor_coefficients_eigen_blocks(self, center, order, initial_vector):
         """仿射能线路段本征递推的 B4 支撑压缩版（多列向量用）。
 
-        实现思路：与 _solution_taylor_coefficients_eigen 相同的标量括号，
+        实现思路：与 _eigen_tail_dense 相同的标量括号，
         但 c̃ 按 sector 行块推进；diag(p1/bracket) 在蓝图预切块上一次预乘
         （预乘量从 size×dim 缩到 size×支撑宽），零列已精确核验丢弃，被删项
         是精确零球，与稠密路径只差求和重结合的舍入地板；回变换逐 sector 用

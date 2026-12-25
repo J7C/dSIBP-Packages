@@ -566,14 +566,21 @@ class RationalMatrixSystem:
         factors: dict[
             tuple[str, ...], dict[str, Any]
         ] = {}
+        # 同一首一分母只分解一次；各矩阵元仍分别贡献奇点见证。
+        decompositions = {}
+        keys = {}
         for row_index, row in enumerate(self.entries):
             for column_index, entry in enumerate(row):
                 numerator, denominator = entry.exact_polynomials()
                 if numerator.is_zero or denominator.degree == 0:
                     continue
-                for factor, exponent in denominator.squarefree_factors():
-                    factor = factor.monic()
-                    key = _polynomial_records(factor)
+                identity = denominator._group_key(keys)
+                if identity not in decompositions:
+                    decompositions[identity] = [
+                        (part.records(), part, power)
+                        for part, power in denominator.squarefree_factors()
+                    ]
+                for key, factor, exponent in decompositions[identity]:
                     item = factors.setdefault(
                         key,
                         {"factor": factor, "pole_order": 0, "witnesses": set()},
@@ -752,82 +759,62 @@ class RationalMatrixSystem:
             )
             return None, report
 
-        quotient_rows: list[list[GaussianPolynomial]] = []
-        exact_residue_rows: list[list[list[GaussianRational]]] = [
-            [
-                [GaussianRational() for _record in resolved.finite]
-                for _column in range(self.dimension)
-            ]
-            for _row in range(self.dimension)
-        ]
-        maximum_degree = 0
-        for row_index, row in enumerate(self.entries):
-            quotient_row: list[GaussianPolynomial] = []
-            for column_index, entry in enumerate(row):
-                numerator, denominator = entry.exact_polynomials()
-                quotient, _remainder = divmod(numerator, denominator)
-                quotient_row.append(quotient)
-                maximum_degree = max(maximum_degree, max(0, quotient.degree))
-                reconstruction = RationalFunction.from_polynomials(
-                    quotient, GaussianPolynomial.from_coefficients([1])
-                )
-                for pole_index, record in enumerate(resolved.finite):
-                    if record.location_exact is None:
-                        report["reason"] = (
-                            f"{record.identifier} is not an exact Q(i) root; "
-                            "formula specialization cannot be certified exactly"
-                        )
-                        return None, report
-                    exact_pole = gaussian_rational(record.location_exact)
-                    exact_residue = entry.local_laurent_coefficients(
-                        exact_pole, -1, -1
-                    )[0]
-                    exact_residue_rows[row_index][column_index][pole_index] = (
-                        exact_residue
-                    )
-                    reconstruction += RationalFunction.from_polynomials(
-                        GaussianPolynomial.from_coefficients([exact_residue]),
-                        GaussianPolynomial.from_coefficients([-exact_pole, GaussianRational(1)]),
-                    )
-                if not (entry - reconstruction).is_zero:
-                    report["reason"] = (
-                        f"exact formula reconstruction failed for entry "
-                        f"({row_index}, {column_index})"
-                    )
-                    return None, report
-            quotient_rows.append(quotient_row)
-        polynomial = tuple(
-            acb_mat(
-                [
-                    [
-                        quotient_rows[row][column].coefficient(degree).to_acb()
-                        for column in range(self.dimension)
-                    ]
-                    for row in range(self.dimension)
-                ]
-            )
-            for degree in range(maximum_degree + 1)
-        )
-
-        poles: list[acb] = []
-        residues: list[acb_mat] = []
+        roots = []
+        poles = []
         for record in resolved.finite:
+            if record.location_exact is None:
+                report["reason"] = (
+                    f"{record.identifier} is not an exact Q(i) root; "
+                    "formula specialization cannot be certified exactly"
+                )
+                return None, report
             if record.location is None:
                 report["reason"] = f"{record.identifier} has no finite root enclosure"
                 return None, report
-            pole = acb(record.location)
-            residue = acb_mat(self.dimension, self.dimension)
-            for row_index, row in enumerate(self.entries):
-                for column_index, _entry in enumerate(row):
-                    residue[row_index, column_index] = (
-                        exact_residue_rows[row_index][column_index][len(poles)].to_acb()
-                    )
-            poles.append(pole)
-            residues.append(residue)
+            roots.append(gaussian_rational(record.location_exact))
+            poles.append(acb(record.location))
+
+        # 对每种 D 共享 D/(x-p) 及其在 p 的值；逐元回乘验证 N，不反复构造有理函数。
+        n = self.dimension
+        residues = [acb_mat(n, n) for _ in roots]
+        polynomial = [acb_mat(n, n)]
+        cofactors = {}
+        for i, row in enumerate(self.entries):
+            for j, entry in enumerate(row):
+                numerator, denominator = entry.exact_polynomials()
+                if numerator.is_zero:
+                    continue
+                key = denominator.records()
+                if key not in cofactors:
+                    parts = []
+                    for index, root in enumerate(roots):
+                        factor = GaussianPolynomial.from_coefficients([-root, 1])
+                        part, rest = divmod(denominator, factor)
+                        if rest.is_zero:
+                            derivative = divmod(part, factor)[1].coefficient(0)
+                            if derivative.is_zero:
+                                report["reason"] = "multiple pole in simple-pole reconstruction"
+                                return None, report
+                            parts.append((index, factor, part, derivative))
+                    cofactors[key] = parts
+                quotient, remainder = divmod(numerator, denominator)
+                reconstruction = quotient * denominator
+                for index, factor, part, derivative in cofactors[key]:
+                    residue = divmod(remainder, factor)[1].coefficient(0) / derivative
+                    reconstruction += part * residue
+                    residues[index][i, j] = residue.to_acb()
+                if reconstruction != numerator:
+                    report["reason"] = f"exact formula reconstruction failed for entry ({i}, {j})"
+                    return None, report
+                for degree, value in enumerate(quotient.coefficients()):
+                    if degree == len(polynomial):
+                        polynomial.append(acb_mat(n, n))
+                    polynomial[degree][i, j] = value.to_acb()
+        maximum_degree = len(polynomial) - 1
 
         candidate = PartialFractionSystem(
             constant=polynomial[0],
-            polynomial_coefficients=polynomial[1:],
+            polynomial_coefficients=tuple(polynomial[1:]),
             residues=tuple(residues),
             poles=tuple(poles),
             name=f"{self.name}-polynomial-simple-poles",
@@ -863,17 +850,20 @@ class RationalMatrixSystem:
 
 
     def to_analytic_system(self, inventory: SingularityInventory | None = None):
-        """通过已有普通点 evaluator API 暴露 exact rational 系统。"""
+        """返回普通点视图；含高阶有限极点时另提供有限历史解递推。"""
 
         from .systems import AnalyticMatrixSystem
 
         resolved = inventory or self.singularity_inventory()
-        return AnalyticMatrixSystem(
-            self.evaluate,
-            self.dimension,
-            tuple(record.location for record in resolved.finite if record.location is not None),
-            self.name,
-        )
+        poles = tuple(record.location for record in resolved.finite if record.location is not None)
+        # 高阶极点仍由原清单控制收敛圆和奇点路由，不冒充简单极点部分分式。
+        if any(record.pole_order > 1 for record in resolved.finite):
+            from .pole_history import PoleHistorySystem
+
+            return PoleHistorySystem(
+                self.evaluate, self.dimension, poles, self.name, entries=self.entries
+            )
+        return AnalyticMatrixSystem(self.evaluate, self.dimension, poles, self.name)
 
     def regular_singular_system_at(
         self,

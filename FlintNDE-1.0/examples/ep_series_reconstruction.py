@@ -132,9 +132,10 @@ def main() -> None:
             and item["reused_validation_sample_count"] > 0
             for item in history[1:]
         ),
-        "candidate_prefix_only":
+        "coefficient_stability": history[-1]["coefficient_stability_passed"],
+        "candidate_pool_used":
             result.effective_parameters["sample_candidate_count"] == 7
-            and result.effective_parameters["unused_sample_candidate_count"] == 1,
+            and result.effective_parameters["unused_sample_candidate_count"] == 0,
         "user_range_respected": all(
             any(abs(point - acb(candidate)).contains(0) for candidate in production_candidates)
             for point in result.sample_points

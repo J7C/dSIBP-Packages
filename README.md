@@ -7,7 +7,7 @@ spacetime: **MadStree**, **dSIBP** and **FlintNDE**.
 | --- | --- | --- |
 | [dSIBP](dSIBP-1.0/) | Wolfram Language | Topology-driven generation of dS IBP relations, parameter-derivative seeds, sector metadata and backend-neutral reduction input for graphs with any number of loops, any topology and mixed massive/massless propagators. |
 | [MadStree](MadStree-1.0/) | Wolfram Language | Assembly of the dS tree and time-only formula: master integrals, recurrence metadata, the analytic `dlog`-form differential equation, and high-precision evaluation of the resulting boundary-value problem. |
-| [FlintNDE](FlintNDE-1.0/) | Python, with a Wolfram Language front end and an optional C++ engine | Arbitrary-precision numerical transport of first-order matrix differential equations `Y'(x) = A(x) Y(x)`, plus reconstruction of half-analytic Laurent/power series in a regulator. An optional C++/FLINT engine runs the fixed-regulator batch contract with bit-identical outputs. |
+| [FlintNDE](FlintNDE-1.0/) | Python, with a Wolfram Language front end and an optional C++ engine | Arbitrary-precision numerical transport of first-order matrix differential equations `Y'(x) = A(x) Y(x)`, plus reconstruction of half-analytic Laurent/power series in a regulator. An optional C++/FLINT engine evaluates fixed-regulator batches, with results checked against Python at the requested precision. |
 
 ## How the packages fit together
 
@@ -43,8 +43,8 @@ dSIBP-Packages/
 | Package | Development version | Release version | Release directory |
 | --- | --- | --- | --- |
 | dSIBP | `030.0` | `1.0` | `dSIBP-1.0/` |
-| MadStree | `v0.24` | `1.0` | `MadStree-1.0/` |
-| FlintNDE | `0.9` | `1.0` | `FlintNDE-1.0/` |
+| MadStree | `v0.26` | `1.0` | `MadStree-1.0/` |
+| FlintNDE | `0.11` | `1.0` | `FlintNDE-1.0/` |
 
 Each package is self-contained and is loaded from its own directory; nothing is read through a
 shared parent path.
@@ -54,8 +54,9 @@ shared parent path.
 - **Wolfram Language** for dSIBP and MadStree, and for the Wolfram front end of FlintNDE.
   `wolframscript` is enough to run every example in this repository.
 - **Python 3.10 or newer** with [`python-flint`](https://github.com/flintlib/python-flint)
-  `>= 0.6` and `sympy >= 1.12` for the numerical transport used by FlintNDE and MadStree.
-  Installing FlintNDE once pulls both in:
+  `>= 0.9.0` and `sympy >= 1.12` for standalone FlintNDE. Replan saved rational-system paths
+  that lack an equation digest or refer to a different equation, variable or coordinate map.
+  Installing FlintNDE once pulls in both dependencies:
 
   ```powershell
   python -m pip install path/to/FlintNDE-1.0

@@ -120,9 +120,9 @@ class RegularSingularSystem:
         if order <= 0:
             raise ValueError("power-log series order must be positive")
         residue = _exact_matrix(self.residue_exact).to_acb()
-        regular = [_exact_matrix(records).to_acb() for records in self.regular_coefficients_exact]
         if self.polynomial_letters or self.history_factory is not None:
             return residue, []
+        regular = [_exact_matrix(records).to_acb() for records in self.regular_coefficients_exact]
         regular.extend(acb_mat(self.dimension, self.dimension) for _ in range(order - len(regular)))
         return residue, regular[:order]
 
@@ -202,11 +202,8 @@ def _diagonalizable_gate_recurrence(
         and (left - right).real > 0
     ]
     gate_order = max(positive_integer_differences, default=0)
-    regular_gate = list(regular[:gate_order])
-    regular_gate.extend(
-        GaussianMatrix.zero(dimension, dimension)
-        for _ in range(gate_order - len(regular_gate))
-    )
+    if not gate_order:
+        return {}, 0, 0
     gates: dict[str, bool] = {}
     actual_maximum_log_degree = 0
     for solution_index, (root, initial) in enumerate(zip(solution_roots, initial_vectors, strict=True), start=1):
@@ -223,10 +220,10 @@ def _diagonalizable_gate_recurrence(
             if finite is not None:
                 right_by_log = finite.right()
             else:
-                for regular_degree in range(degree):
+                for regular_degree in range(min(degree, len(regular))):
                     earlier = series[degree - 1 - regular_degree]
                     for log_degree, coefficient in enumerate(earlier):
-                        right_by_log[log_degree] += regular_gate[regular_degree] * coefficient
+                        right_by_log[log_degree] += regular[regular_degree] * coefficient
             absolute_power = root + degree
             if absolute_power not in roots:
                 inverse = GaussianMatrix.zero(dimension, dimension)
@@ -871,13 +868,10 @@ def build_exact_power_log_series(
             "has not passed validation; regenerate the manifest for the current "
             "system before solving"
         )
-    _residue, regular = system.exact_data()
     dimension = system.dimension
-    regular = list(regular[:series_order])
-    regular.extend(
-        GaussianMatrix.zero(dimension, dimension)
-        for _ in range(series_order - len(regular))
-    )
+    if not system.polynomial_letters and system.history_factory is None:
+        _, regular = system.exact_data()
+        regular.extend(GaussianMatrix.zero(dimension, dimension) for _ in range(series_order - len(regular)))
     identity = GaussianMatrix.identity(dimension)
     route = manifest.get("route")
 
@@ -1404,10 +1398,10 @@ def _build_diagonalizable_no_log_batch(
         base_denominators.append(base_row)
         resonance_degrees.append(resonance_row)
     for degree in range(1, series_order + 1):
-        right = acb_mat(dimension, count)
         if finite is not None:
             right = finite.right()[0]
         else:
+            right = acb_mat(dimension, count)
             for regular_degree in range(min(degree, len(regular))):
                 right += regular[regular_degree] * history[degree - 1 - regular_degree]
         coefficient = solver(right, solution_roots_exact, degree) if solver is not None else None
@@ -1474,10 +1468,6 @@ def _build_diagonalizable_basis(
     _, regular = system.acb_data(series_order)
     dimension = system.dimension
     roots_exact = [gaussian_rational(value) for value in manifest["roots_exact"]]
-    projectors = {
-        root: _exact_matrix(records).to_acb()
-        for root, records in zip(roots_exact, manifest["projectors_exact"])
-    }
     solution_roots_exact = [
         gaussian_rational(value) for value in manifest["solution_roots_exact"]
     ]
@@ -1508,6 +1498,10 @@ def _build_diagonalizable_basis(
             basis = None
         if basis is not None:
             return basis
+    projectors = {
+        root: _exact_matrix(records).to_acb()
+        for root, records in zip(roots_exact, manifest["projectors_exact"])
+    }
     series_by_solution: list[list[list[acb_mat]]] = []
     actual_maximum_log_degree = 0
     for solution_index, (root_exact, initial) in enumerate(

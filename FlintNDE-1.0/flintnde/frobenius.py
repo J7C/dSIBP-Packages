@@ -24,6 +24,9 @@ from .numeric_structure import (
 )
 
 
+from .polynomial_letters import recurrence_history
+
+
 def _exact_matrix(records: list[list[Any]]) -> GaussianMatrix:
     """把二维 exact 记录恢复为原维 FLINT Q(i) 矩阵。"""
 
@@ -81,6 +84,7 @@ class RegularSingularSystem:
     residue_exact: list[list[Any]]
     regular_coefficients_exact: tuple[list[list[Any]], ...]
     name: str = "regular-singular-system"
+    polynomial_letters: tuple = ()
 
     @property
     def dimension(self) -> int:
@@ -192,11 +196,6 @@ def build_exact_frobenius_manifest(
         and (left - right).real > 0
     ]
     gate_order = max(positive_integer_differences, default=0)
-    regular_gate = list(regular[:gate_order])
-    regular_gate.extend(
-        GaussianMatrix.zero(dimension, dimension)
-        for _ in range(gate_order - len(regular_gate))
-    )
     solution_roots: list[GaussianRational] = []
     initial_vectors: list[GaussianMatrix] = []
     for root, vectors in zip(roots, nullspaces):
@@ -208,16 +207,22 @@ def build_exact_frobenius_manifest(
 
     for solution_index, (root, initial) in enumerate(zip(solution_roots, initial_vectors), start=1):
         series: list[list[GaussianMatrix]] = [[initial]]
+        history = recurrence_history(system, 1, exact=True) if gate_order else None
         for degree in range(1, gate_order + 1):
-            previous_log_degree = max(len(item) for item in series) - 1
-            right_by_log = [
-                GaussianMatrix.zero(dimension, 1)
-                for _ in range(previous_log_degree + 1)
-            ]
-            for regular_degree in range(degree):
-                earlier = series[degree - 1 - regular_degree]
-                for log_degree, coefficient in enumerate(earlier):
-                    right_by_log[log_degree] += regular_gate[regular_degree] * coefficient
+            if history is not None:
+                history.push(series[-1])
+                right_by_log = history.right()
+                previous_log_degree = len(right_by_log) - 1
+            else:
+                previous_log_degree = max(len(item) for item in series) - 1
+                right_by_log = [
+                    GaussianMatrix.zero(dimension, 1)
+                    for _ in range(previous_log_degree + 1)
+                ]
+                for regular_degree in range(min(degree, len(regular))):
+                    earlier = series[degree - 1 - regular_degree]
+                    for log_degree, coefficient in enumerate(earlier):
+                        right_by_log[log_degree] += regular[regular_degree] * coefficient
             absolute_power = root + degree
             if absolute_power not in roots:
                 inverse = GaussianMatrix.zero(dimension, dimension)
@@ -340,13 +345,10 @@ def build_exact_power_log_series(
             "has not passed validation; regenerate the manifest for the current "
             "system before solving"
         )
-    _residue, regular = system.exact_data()
     dimension = system.dimension
-    regular = list(regular[:series_order])
-    regular.extend(
-        GaussianMatrix.zero(dimension, dimension)
-        for _ in range(series_order - len(regular))
-    )
+    if not system.polynomial_letters:
+        _, regular = system.exact_data()
+        regular.extend(GaussianMatrix.zero(dimension, dimension) for _ in range(series_order - len(regular)))
     identity = GaussianMatrix.identity(dimension)
     route = manifest.get("route")
 
@@ -358,16 +360,23 @@ def build_exact_power_log_series(
             [nilpotent**log_degree / math.factorial(log_degree)]
             for log_degree in range(maximum_log_degree + 1)
         ]
+        history = recurrence_history(system, dimension, exact=True)
         for degree in range(1, series_order + 1):
+            if history is not None:
+                history.push([row[-1] for row in by_log])
+                history_rhs = history.right()
             inverse = (identity * degree - nilpotent).inverse()
             degree_coefficients = [
                 GaussianMatrix.zero(dimension, dimension)
                 for _ in range(maximum_log_degree + 1)
             ]
             for log_degree in range(maximum_log_degree, -1, -1):
-                right = GaussianMatrix.zero(dimension, dimension)
-                for regular_degree in range(degree):
-                    right += regular[regular_degree] * by_log[log_degree][degree - 1 - regular_degree]
+                if history is not None:
+                    right = history_rhs[log_degree]
+                else:
+                    right = GaussianMatrix.zero(dimension, dimension)
+                    for regular_degree in range(degree):
+                        right += regular[regular_degree] * by_log[log_degree][degree - 1 - regular_degree]
                 if log_degree < maximum_log_degree:
                     right -= degree_coefficients[log_degree + 1] * (log_degree + 1)
                 degree_coefficients[log_degree] = inverse * right
@@ -410,16 +419,22 @@ def build_exact_power_log_series(
         zip(solution_roots, initial_vectors), start=1
     ):
         series: list[list[GaussianMatrix]] = [[initial]]
+        history = recurrence_history(system, 1, exact=True)
         for degree in range(1, series_order + 1):
-            previous_log_degree = max(len(item) for item in series) - 1
-            right_by_log = [
-                GaussianMatrix.zero(dimension, 1)
-                for _ in range(previous_log_degree + 1)
-            ]
-            for regular_degree in range(degree):
-                earlier = series[degree - 1 - regular_degree]
-                for log_degree, coefficient in enumerate(earlier):
-                    right_by_log[log_degree] += regular[regular_degree] * coefficient
+            if history is not None:
+                history.push(series[-1])
+                right_by_log = history.right()
+                previous_log_degree = len(right_by_log) - 1
+            else:
+                previous_log_degree = max(len(item) for item in series) - 1
+                right_by_log = [
+                    GaussianMatrix.zero(dimension, 1)
+                    for _ in range(previous_log_degree + 1)
+                ]
+                for regular_degree in range(degree):
+                    earlier = series[degree - 1 - regular_degree]
+                    for log_degree, coefficient in enumerate(earlier):
+                        right_by_log[log_degree] += regular[regular_degree] * coefficient
             absolute_power = root + degree
             if absolute_power not in projectors:
                 inverse = GaussianMatrix.zero(dimension, dimension)
@@ -470,6 +485,7 @@ def _build_single_root_basis_from_data(
     nilpotent: acb_mat,
     manifest: dict[str, Any],
     series_order: int,
+    history=None,
 ) -> PowerLogBasis:
     """由已数值化的单根 Jordan 数据构造 power-log 基。"""
 
@@ -477,21 +493,27 @@ def _build_single_root_basis_from_data(
     maximum_log_degree = int(manifest["maximum_log_degree"])
     coefficient_by_log: list[list[acb_mat]] = []
     nilpotent_power = acb_mat(identity)
+    powers = []
     for log_degree in range(maximum_log_degree + 1):
         if log_degree > 0:
             nilpotent_power = nilpotent_power * nilpotent
+        powers.append(nilpotent_power)
         coefficient_by_log.append([nilpotent_power / acb(math.factorial(log_degree))])
     for degree in range(1, series_order + 1):
+        if history is not None:
+            history.push([row[-1] for row in coefficient_by_log])
+            history_rhs = history.right()
         operator_inverse = acb_mat(dimension, dimension)
-        nilpotent_power = acb_mat(identity)
-        for nilpotent_degree in range(maximum_log_degree + 1):
-            operator_inverse += nilpotent_power / acb(degree ** (nilpotent_degree + 1))
-            nilpotent_power = nilpotent_power * nilpotent
+        for exponent, power in enumerate(powers, 1):
+            operator_inverse += power / acb(degree ** exponent)
         degree_coefficients = [acb_mat(dimension, dimension) for _ in range(maximum_log_degree + 1)]
         for log_degree in range(maximum_log_degree, -1, -1):
-            right = acb_mat(dimension, dimension)
-            for regular_degree in range(degree):
-                right += regular[regular_degree] * coefficient_by_log[log_degree][degree - 1 - regular_degree]
+            if history is not None:
+                right = history_rhs[log_degree]
+            else:
+                right = acb_mat(dimension, dimension)
+                for regular_degree in range(degree):
+                    right += regular[regular_degree] * coefficient_by_log[log_degree][degree - 1 - regular_degree]
             if log_degree < maximum_log_degree:
                 right -= degree_coefficients[log_degree + 1] * acb(log_degree + 1)
             degree_coefficients[log_degree] = operator_inverse * right
@@ -518,10 +540,11 @@ def _build_single_root_basis(
 ) -> PowerLogBasis:
     """构造 exact 单根任意 Jordan 链的 power-log 基。"""
 
-    _, regular = system.acb_data(series_order)
+    regular = [] if system.polynomial_letters else system.acb_data(series_order)[1]
     return _build_single_root_basis_from_data(
         dimension=system.dimension,
         regular=regular,
+        history=recurrence_history(system, system.dimension),
         root=gaussian_rational(manifest["root_exact"]).to_acb(),
         nilpotent=_exact_matrix(manifest["nilpotent_exact"]).to_acb(),
         manifest=manifest,
@@ -536,7 +559,7 @@ def _build_diagonalizable_basis(
 ) -> PowerLogBasis:
     """构造可对角化 residue，并按 exact gate 动态加入共振 log。"""
 
-    _, regular = system.acb_data(series_order)
+    regular = [] if system.polynomial_letters else system.acb_data(series_order)[1]
     dimension = system.dimension
     roots_exact = [gaussian_rational(value) for value in manifest["roots_exact"]]
     projectors = {
@@ -552,24 +575,39 @@ def _build_diagonalizable_basis(
         for records in manifest["initial_vectors_exact"]
     ]
     gates = {str(key): bool(value) for key, value in manifest["resonance_gates"].items()}
+    # 重根各列共享同一移位算子；限制存储量，避免保存整条大矩阵序列。
+    from functools import lru_cache
+
+    @lru_cache(maxsize=max(1, min(series_order, 262144 // (dimension * dimension))))
+    def shifted_inverse(power):
+        inverse = acb_mat(dimension, dimension)
+        for root, projector in projectors.items():
+            if root != power:
+                inverse += projector / (power - root).to_acb()
+        return inverse
+
     series_by_solution: list[list[list[acb_mat]]] = []
     actual_maximum_log_degree = 0
     for solution_index, (root_exact, initial) in enumerate(
         zip(solution_roots_exact, initial_vectors), start=1
     ):
         series: list[list[acb_mat]] = [[initial]]
+        history = recurrence_history(system, 1, exact=False)
         for degree in range(1, series_order + 1):
-            previous_log_degree = max(len(item) for item in series) - 1
-            right_by_log = [acb_mat(dimension, 1) for _ in range(previous_log_degree + 1)]
-            for regular_degree in range(degree):
-                earlier = series[degree - 1 - regular_degree]
-                for log_degree, coefficient in enumerate(earlier):
-                    right_by_log[log_degree] += regular[regular_degree] * coefficient
+            if history is not None:
+                history.push(series[-1])
+                right_by_log = history.right()
+                previous_log_degree = len(right_by_log) - 1
+            else:
+                previous_log_degree = max(len(item) for item in series) - 1
+                right_by_log = [acb_mat(dimension, 1) for _ in range(previous_log_degree + 1)]
+                for regular_degree in range(degree):
+                    earlier = series[degree - 1 - regular_degree]
+                    for log_degree, coefficient in enumerate(earlier):
+                        right_by_log[log_degree] += regular[regular_degree] * coefficient
             absolute_power = root_exact + degree
             if absolute_power not in projectors:
-                inverse = acb_mat(dimension, dimension)
-                for root, projector in projectors.items():
-                    inverse += projector / (absolute_power - root).to_acb()
+                inverse = shifted_inverse(absolute_power)
                 coefficients = [acb_mat(dimension, 1) for _ in range(previous_log_degree + 1)]
                 for log_degree in range(previous_log_degree, -1, -1):
                     corrected = acb_mat(right_by_log[log_degree])
@@ -578,10 +616,7 @@ def _build_diagonalizable_basis(
                     coefficients[log_degree] = inverse * corrected
             else:
                 resonant_projector = projectors[absolute_power]
-                reduced_inverse = acb_mat(dimension, dimension)
-                for root, projector in projectors.items():
-                    if root != absolute_power:
-                        reduced_inverse += projector / (absolute_power - root).to_acb()
+                reduced_inverse = shifted_inverse(absolute_power)
                 coefficients = [acb_mat(dimension, 1) for _ in range(previous_log_degree + 2)]
                 for log_degree in range(previous_log_degree, -1, -1):
                     corrected = acb_mat(right_by_log[log_degree])

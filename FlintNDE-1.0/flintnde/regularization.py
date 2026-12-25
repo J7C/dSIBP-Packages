@@ -580,10 +580,11 @@ def _solve_sample(
         target_relative_error=nde_tolerance,
     )
     nde_error = result["relative_difference_inf"]
-    if not nde_error < nde_tolerance:
+    if not result.get("target_relative_error_met", nde_error < nde_tolerance):
         raise SeriesValidationError(
             f"NDE refinement failed at {sample_point.str(30)}: "
-            f"relative difference {nde_error.str(20)} is not below {nde_tolerance.str(20)}"
+            f"point difference {result.get('max_output_difference', str(nde_error))}, "
+            f"local radius {result.get('max_local_relative_radius')}, tolerance {nde_tolerance.str(20)}"
         )
     endpoint = acb_mat(result["primary_snapshots"][-1])
     boundary_initialization = next(
@@ -902,6 +903,33 @@ def _fit_coefficient_vectors(
         acb_mat([[solved[degree, component]] for component in range(dimension)])
         for degree in range(count)
     )
+
+
+def _coefficient_stability(points, values, leading, coefficients, count, tolerance):
+    """Compare the requested coefficients with an independent lower-degree fit.
+
+    Drop one production point. Holdouts remain entirely outside both fits.
+    Test each component separately, using an absolute scale below unity.
+    """
+    if len(points) <= count:
+        return None, []
+    lower = _fit_coefficient_vectors(points[:-1], values[:-1], leading)
+    checks = []
+    digits = retained_serialization_digits()
+    for index, current in enumerate(coefficients[:count]):
+        for row in range(current.nrows()):
+            value = current[row, 0]
+            change = abs(value - lower[index][row, 0]).upper()
+            magnitude = abs(value)
+            scaled = change / arb(1).max(magnitude)
+            checks.append({
+                "power": leading + index, "component": row,
+                "absolute_change": change.str(digits),
+                "relative_change": None if magnitude.contains(0) else (change / magnitude).str(digits),
+                "scaled_change": scaled.str(digits),
+                "passed": bool(scaled < tolerance),
+            })
+    return all(check["passed"] for check in checks), checks
 
 
 def _evaluate_coefficients(
@@ -1480,7 +1508,12 @@ def reconstruct_series_solution(
                     "passed": bool(residual < tolerance),
                 }
             )
-        accepted = all(residual < tolerance for residual in residuals)
+        value_checks_passed = all(residual < tolerance for residual in residuals)
+        coefficient_checks_passed, changes = _coefficient_stability(
+            current_points, tuple(production_values), resolved_leading, internal_coefficients,
+            requested_coefficient_count, tolerance,
+        )
+        accepted = value_checks_passed and coefficient_checks_passed is True
         expansion_history.append(
             {
                 "round": round_index,
@@ -1491,6 +1524,9 @@ def reconstruct_series_solution(
                     0 if round_index == 1 else len(validation_values)
                 ),
                 "maximum_validation_relative_residual": max(residuals).str(retained_serialization_digits()),
+                "validation_values_passed": value_checks_passed,
+                "coefficient_stability_passed": coefficient_checks_passed,
+                "coefficient_changes": changes,
                 "passed": accepted,
             }
         )
@@ -1522,9 +1558,10 @@ def reconstruct_series_solution(
             precision_failure_reason = "fit_round_limit_reached"
             detail = f"fit_max_rounds={fit_max_rounds} was reached"
         precision_warning = (
-            "series validation remained above tolerance after incremental fitting "
+            "series validation or coefficient stability failed after incremental fitting "
             f"through internal power {resolved_leading + current_count - 1}: "
-            f"maximum residual {last_residual}, tolerance {tolerance.str(20)}; {detail}. "
+            f"maximum residual {last_residual}, coefficient stability {coefficient_checks_passed}, "
+            f"tolerance {tolerance.str(20)}; {detail}. "
             "Returning the current best coefficients without precision certification."
         )
         warnings.warn(precision_warning, RuntimeWarning, stacklevel=2)
@@ -1582,6 +1619,9 @@ def reconstruct_series_solution(
         "production_solves": production_reports,
         "validation_solves": validation_reports,
         "fit_expansion_history": expansion_history,
+        "validation_values_passed": value_checks_passed,
+        "coefficient_stability_passed": coefficient_checks_passed,
+        "coefficient_changes": changes,
         "production_values_reused": sum(
             item["reused_production_sample_count"] for item in expansion_history[1:]
         ),

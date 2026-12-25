@@ -86,6 +86,52 @@ class ActiveBlock:
 
 
 @dataclass(frozen=True)
+class _ProjectedBlock(ActiveBlock):
+    """保留原块供显式接口和单极点使用；因子仅用于普通段共享槽。"""
+
+    signs: tuple[int, ...]
+
+
+def _project(block: ActiveBlock, entries: dict[tuple[int, tuple[int, ...]], GaussianRational]) -> ActiveBlock:
+    """只接受逐元精确等于首行或其负值的满支撑块，避免归一化和因子内相消。"""
+    m, n = len(block.rows), len(block.columns)
+    if m + n >= len(entries) or len(entries) != m * n:
+        return block
+    first = block.columns[0]
+    signs = [1]
+    for i in range(1, m):
+        sign = 1 if entries[i, first] == entries[0, first] else -1
+        if any(entries[i, col] != (entries[0, col] if sign == 1 else -entries[0, col])
+               for col in block.columns):
+            return block
+        signs.append(sign)
+    return _ProjectedBlock(block.rows, block.columns, block.matrix, tuple(signs))
+
+
+def _batch(actions):
+    """同一行组按极点叠 V、横拼 U；复用已有输入槽，不拆分旁观轴与多列。"""
+    if len(actions) < 2:
+        return None
+    slot = actions[0][1][0][0]
+    blocks = []
+    poles = []
+    for pole, sources in actions:
+        if len(sources) != 1:
+            return None
+        source, block = sources[0]
+        if source != slot or not isinstance(block, _ProjectedBlock):
+            return None
+        blocks.append(block)
+        poles.append(pole)
+    # 对角缩放也用 Acb 矩阵；限制合批宽度，避免引入大的稠密平方项。
+    if len(poles) > 8:
+        return None
+    left = acb_mat([list(row) for row in zip(*(b.signs for b in blocks))])
+    right = acb_mat([[b.matrix[0, j] for j in range(len(b.columns))] for b in blocks])
+    return slot, left, right, tuple(poles)
+
+
+@dataclass(frozen=True)
 class BlockResidue:
     dimension: int
     blocks: tuple[ActiveBlock, ...]
@@ -147,7 +193,7 @@ def compile_block_residue(
         matrix = acb_mat(len(rows), len(columns))
         for (row, column), value in entries.items():
             matrix[row, column_index[column]] = value.to_acb()
-        blocks.append(ActiveBlock(rows, columns, matrix))
+        blocks.append(_project(ActiveBlock(rows, columns, matrix), entries))
     return BlockResidue(dimension, tuple(blocks))
 
 
@@ -156,34 +202,39 @@ class BlockResidues(Sequence):
 
     def __init__(self, operators: Sequence[BlockResidue]):
         self.operators = tuple(operators)
-        grouped: dict[Layout, dict[Layout, list[tuple[int, acb_mat]]]] = {}
-        for pole_index, operator in enumerate(self.operators):
-            for block in operator.blocks:
-                grouped.setdefault(block.rows, {}).setdefault(block.columns, []).append(
-                    (pole_index, block.matrix)
-                )
-        self.groups = tuple(
-            (rows, tuple((columns, tuple(actions)) for columns, actions in sources.items()))
-            for rows, sources in grouped.items()
-        )
-        self.source_layouts = tuple(dict.fromkeys(
-            columns for _rows, sources in self.groups for columns, _actions in sources
-        ))
-        outputs = [
-            destination
-            for rows, _sources in self.groups
-            for destinations in rows
-            for destination in destinations
-        ]
         dimension = self.operators[0].dimension if self.operators else 0
-        self.tiled_outputs = sorted(outputs) == list(range(dimension))
+        full_layout = tuple((i,) for i in range(dimension))
+        slots = {full_layout: 0}
+        grouped: dict[Layout, dict[int, list[tuple[int, ActiveBlock]]]] = {}
+        for pole, operator in enumerate(self.operators):
+            for block in operator.blocks:
+                slot = slots.setdefault(block.columns, len(slots))
+                grouped.setdefault(block.rows, {}).setdefault(pole, []).append((slot, block))
+        self.ordered_rows = tuple(row for rows in grouped for row in rows) == full_layout
         row_plans: list[list[tuple[int, int, int]]] = [[] for _ in range(dimension)]
-        for group_index, (rows, _sources) in enumerate(self.groups):
+        for group_index, rows in enumerate(grouped):
             for row, destinations in enumerate(rows):
                 for spectator, destination in enumerate(destinations):
                     row_plans[destination].append((group_index, row, spectator))
         self.row_plans = tuple(tuple(plan) for plan in row_plans)
         self._sum_vectors: dict[int, acb_mat] = {}
+        # 仅复用已有输入槽，避免为恢复上阶状态另行打包输出行。
+        groups = []
+        self._batches = {}
+        for rows, by_pole in grouped.items():
+            direct = len(by_pole) == 1 and all(
+                len(self.row_plans[i]) == 1 for row in rows for i in row)
+            output_slot = slots.get(rows) if direct else None
+            batch = _batch(tuple(by_pole.items()))
+            if batch is not None:
+                self._batches[len(groups)] = batch
+            groups.append((output_slot, tuple(
+                (pole, [(slot, block.matrix) for slot, block in sources])
+                for pole, sources in by_pole.items()
+            )))
+        self.pole_groups = tuple(groups)
+        self.pack_layouts = tuple((layout, all(len(row) == 1 for row in layout))
+                                  for layout in tuple(slots)[1:])
 
     def __len__(self) -> int:
         return len(self.operators)
@@ -200,142 +251,145 @@ class BlockResidues(Sequence):
         """按输出状态递推，整块共享打包并在累计完成后写回完整解。"""
 
         dimension, rhs_count = initial.nrows(), initial.ncols()
-        solution = [acb_mat(initial)]
+        zero = acb_mat(dimension, dimension)
         polynomial_terms = tuple(
             (degree, matrix) for degree, matrix in enumerate(polynomial)
-            if any(matrix[row, column] != 0 for row in range(dimension) for column in range(dimension))
+            if not (matrix == zero)
         )
-        states = [
-            [
-                [acb_mat(len(rows), len(rows[0]) * rhs_count) for _action in actions]
-                for _columns, actions in sources
-            ]
-            for rows, sources in self.groups
-        ]
-        full_layout = tuple((row,) for row in range(dimension))
-        if not polynomial_terms:
-            return self._assembled_solution(
-                initial, order, offsets, states, full_layout,
-            )
-        for degree in range(order):
-            current = solution[degree]
-            packed = {
-                layout: current if layout == full_layout else acb_mat([
-                    [current[source, rhs] for source in sources for rhs in range(rhs_count)]
-                    for sources in layout
-                ])
-                for layout in self.source_layouts
-            }
-            total = acb_mat(dimension, rhs_count)
-            for power, matrix in polynomial_terms:
-                if power <= degree:
-                    total += matrix * solution[degree - power]
-            for group_index, (rows, sources) in enumerate(self.groups):
-                accumulated = acb_mat(len(rows), len(rows[0]) * rhs_count)
-                for source_index, (columns, actions) in enumerate(sources):
-                    source = packed[columns]
-                    source_states = states[group_index][source_index]
-                    for action_index, (pole_index, matrix) in enumerate(actions):
-                        # w[n]=R*u[n]，故 w[n]=(w[n-1]-R*c[n])/(p-center)。
-                        state = (source_states[action_index] - matrix * source) / offsets[pole_index]
-                        source_states[action_index] = state
-                        accumulated += state
-                if rows == full_layout:
-                    total += accumulated
-                else:
-                    for row, destinations in enumerate(rows):
-                        for spectator, destination in enumerate(destinations):
-                            for rhs in range(rhs_count):
-                                total[destination, rhs] += accumulated[row, spectator * rhs_count + rhs]
-            solution.append(total / acb(degree + 1))
-        return solution
-
-    def _assembled_solution(
-        self, initial: acb_mat, order: int, offsets: Sequence[acb],
-        states: list, full_layout: Layout,
-    ) -> list[acb_mat]:
-        """按全局行汇总各输出块，避免 Python 逐元素 gather/scatter。
-
-        source 打包用整行拼接；每个输出块在 C 层完成乘法和缩放后，单一贡献行
-        直接引用，多贡献行有两条汇总路线：C 路线（每目的地一次小矩阵构造＋
-        ones 乘＋表化）；折叠路线（``FH_BLOCK_ASSEMBLY`` 缺省开）用 Python
-        zip 行和替代三连派发，并把除数 (n+1) 合并到装配完成后一次施加。
-        折叠路线只重排标量除法与求和的结合序，求和遍历顺序与 C 路线一致。
-        """
-
-        dimension, rhs_count = initial.nrows(), initial.ncols()
         fast_rows = os.environ.get("FH_BLOCK_ASSEMBLY", "1") == "1"
         solution = [acb_mat(initial)]
+        states = [[None] * len(actions) for _, actions in self.pole_groups]
+        # 仅 dlog：中心变化时重建 D，所有阶次共享；跨中心只复用 U、V 和布局。
+        batches = {}
+        if not polynomial_terms and order > 0 and self._batches:
+            inverses = {}
+            for index, (slot, left, right, poles) in self._batches.items():
+                scale = acb_mat(len(poles), len(poles))
+                for i, pole in enumerate(poles):
+                    if pole not in inverses:
+                        inverses[pole] = acb(1) / offsets[pole]
+                    scale[i, i] = inverses[pole]
+                batches[index] = slot, left, right, scale
+        flat_inputs = ()
+        if rhs_count == 1 and fast_rows and not self.ordered_rows:
+            flat_inputs = tuple((len(layout), len(layout[0]), tuple(i for row in layout for i in row))
+                                for layout, _ in self.pack_layouts)
         for degree in range(order):
-            current = solution[degree]
-            current_table = None
-            packed_cache: dict[Layout, acb_mat] = {}
+            current = solution[-1]
+            packed = [current]
+            if flat_inputs:
+                values = current.entries()
+                for m, n, indices in flat_inputs:
+                    packed.append(acb_mat(m, n, [values[i] for i in indices]))
+            elif self.pack_layouts:
+                table = current.table()
+                for layout, single in self.pack_layouts:
+                    if single:
+                        packed.append(acb_mat([table[i] for i, in layout]))
+                    else:
+                        packed.append(acb_mat([[entry for i in row for entry in table[i]]
+                                               for row in layout]))
             divisor = acb(degree + 1)
             group_tables = []
-            for group_index, (rows, sources) in enumerate(self.groups):
+            for group_index, (output_slot, actions) in enumerate(self.pole_groups):
+                if group_index in batches:
+                    # Z_n = D (Z_{n-1} - V Y_n)，U Z_n 在原行组内求和。
+                    slot, left, right, scale = batches[group_index]
+                    rhs = right * packed[slot]
+                    previous = states[group_index][0]
+                    state = scale * (-rhs if previous is None else previous - rhs)
+                    states[group_index][0] = state
+                    accumulated = left * state
+                    group_tables.append(
+                        accumulated.table() if fast_rows else (accumulated / divisor).table()
+                    )
+                    continue
+                # 有多项式贡献时 n Y_n 不再等于单极点状态。
+                if polynomial_terms:
+                    output_slot = None
                 accumulated = None
-                for source_index, (columns, actions) in enumerate(sources):
-                    if columns == full_layout:
-                        source = current
-                    else:
-                        source = packed_cache.get(columns)
-                        if source is None:
-                            if current_table is None:
-                                current_table = current.table()
-                            source = acb_mat([
-                                [entry for index in indices for entry in current_table[index]]
-                                for indices in columns
-                            ])
-                            packed_cache[columns] = source
-                    source_states = states[group_index][source_index]
-                    for action_index, (pole_index, matrix) in enumerate(actions):
-                        state = (source_states[action_index] - matrix * source) / offsets[pole_index]
-                        source_states[action_index] = state
-                        accumulated = state if accumulated is None else accumulated + state
+                for j, (pole, sources) in enumerate(actions):
+                    slot, matrix = sources[0]
+                    rhs = matrix * packed[slot]
+                    for slot, matrix in sources[1:]:
+                        rhs += matrix * packed[slot]
+                    # 单一括号行的上阶右端就是 n Y_n，无需额外保存。
+                    previous = states[group_index][j]
+                    if output_slot is not None and degree:
+                        previous = packed[output_slot] * degree
+                    state = (-rhs if previous is None else previous - rhs) / offsets[pole]
+                    if output_slot is None:
+                        states[group_index][j] = state
+                    accumulated = state if accumulated is None else accumulated + state
                 group_tables.append(
                     accumulated.table() if fast_rows else (accumulated / divisor).table()
                 )
-            if fast_rows:
-                next_rows = []
-                for plan in self.row_plans:
-                    if not plan:
-                        # 该输出行在当前留数算子里没有贡献；无多项式时系数严格为零。
-                        next_rows.append([acb(0)] * rhs_count)
-                        continue
-                    group_index, row, spectator = plan[0]
-                    total = group_tables[group_index][row][
-                        spectator * rhs_count:(spectator + 1) * rhs_count
-                    ]
-                    for group_index, row, spectator in plan[1:]:
-                        contribution = group_tables[group_index][row][
-                            spectator * rhs_count:(spectator + 1) * rhs_count
-                        ]
-                        total = [left + right for left, right in zip(total, contribution)]
-                    next_rows.append(total)
-                solution.append(acb_mat(next_rows) / divisor)
-                continue
+            total = (self._assemble_rows(group_tables, rhs_count, fast_rows)
+                     if group_tables else acb_mat(dimension, rhs_count))
+            for power, matrix in polynomial_terms:
+                if power > degree:
+                    break
+                term = matrix * solution[degree - power]
+                total += term if fast_rows else term / divisor
+            solution.append(total / divisor if fast_rows else total)
+        return solution
+
+    def _assemble_rows(self, group_tables, rhs_count, fast_rows):
+        """按物理行序还原旁观指标并汇总重叠行；对照路线已在块内除阶数。"""
+        if fast_rows and self.ordered_rows:
+            return acb_mat([row for block in group_tables for row in block])
+        if fast_rows and rhs_count == 1:
+            # 单列时旁观下标就是列号，重叠行仍按原顺序逐项相加。
+            values = []
+            for plan in self.row_plans:
+                if not plan:
+                    values.append(acb(0))
+                    continue
+                group, row, spectator = plan[0]
+                value = group_tables[group][row][spectator]
+                for group, row, spectator in plan[1:]:
+                    value += group_tables[group][row][spectator]
+                values.append(value)
+            return acb_mat(len(values), 1, values)
+        if fast_rows:
             next_rows = []
             for plan in self.row_plans:
                 if not plan:
-                    # 该输出行在当前留数算子里没有贡献；无多项式时系数严格为零。
+                    # 留数未覆盖的行在此补零，多项式另计。
                     next_rows.append([acb(0)] * rhs_count)
                     continue
-                if len(plan) == 1:
-                    group_index, row, spectator = plan[0]
-                    next_rows.append(group_tables[group_index][row][
-                        spectator * rhs_count:(spectator + 1) * rhs_count
-                    ])
-                    continue
-                stack = acb_mat([
-                    group_tables[group_index][row][
+                group_index, row, spectator = plan[0]
+                total = group_tables[group_index][row][
+                    spectator * rhs_count:(spectator + 1) * rhs_count
+                ]
+                for group_index, row, spectator in plan[1:]:
+                    contribution = group_tables[group_index][row][
                         spectator * rhs_count:(spectator + 1) * rhs_count
                     ]
-                    for group_index, row, spectator in plan
+                    total = [left + right for left, right in zip(total, contribution)]
+                next_rows.append(total)
+            return acb_mat(next_rows)
+        next_rows = []
+        for plan in self.row_plans:
+            if not plan:
+                # 留数未覆盖的行在此补零，多项式另计。
+                next_rows.append([acb(0)] * rhs_count)
+                continue
+            if len(plan) == 1:
+                group_index, row, spectator = plan[0]
+                next_rows.append(group_tables[group_index][row][
+                    spectator * rhs_count:(spectator + 1) * rhs_count
                 ])
-                ones = self._sum_vectors.get(len(plan))
-                if ones is None:
-                    ones = acb_mat([[acb(1)] * len(plan)])
-                    self._sum_vectors[len(plan)] = ones
-                next_rows.append((ones * stack).table()[0])
-            solution.append(acb_mat(next_rows))
-        return solution
+                continue
+            stack = acb_mat([
+                group_tables[group_index][row][
+                    spectator * rhs_count:(spectator + 1) * rhs_count
+                ]
+                for group_index, row, spectator in plan
+            ])
+            ones = self._sum_vectors.get(len(plan))
+            if ones is None:
+                ones = acb_mat([[acb(1)] * len(plan)])
+                self._sum_vectors[len(plan)] = ones
+            next_rows.append((ones * stack).table()[0])
+        return acb_mat(next_rows)

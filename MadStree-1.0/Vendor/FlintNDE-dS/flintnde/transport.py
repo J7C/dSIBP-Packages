@@ -16,11 +16,12 @@ import os
 import time
 import warnings
 from dataclasses import replace
+from math import ceil, log2
 from pathlib import Path
 from typing import Any
 from collections.abc import Sequence
 
-from flint import acb, acb_mat, acb_poly, arb
+from flint import acb, acb_mat, acb_poly, arb, ctx
 
 from .boundary import ExponentialBoundary, FrobeniusBoundary
 from .core import (
@@ -40,6 +41,7 @@ from .savepoints import (
 from .singularities import RationalMatrixSystem
 from .systems import AnalyticMatrixSystem, PartialFractionSystem
 from .polynomial_letters import PolynomialLetterSystem
+from .vertex_sectors import VertexAffineSystem, VertexSectorSystem, _b4_blocks_enabled, _physical_series
 
 
 def vector_taylor_coefficients(
@@ -52,12 +54,52 @@ def vector_taylor_coefficients(
     dimension = matrix_coefficients[0].nrows()
     if initial_vector.nrows() != dimension or initial_vector.ncols() < 1:
         raise ValueError("initial vector dimension mismatch")
+    order = len(matrix_coefficients)
+    if (dimension <= 2 and order >= 128) or (dimension <= 8 and order >= 256):
+        return _convolution_series(matrix_coefficients, initial_vector)
     solution = [acb_mat(initial_vector)]
     for degree in range(len(matrix_coefficients)):
         total = acb_mat(dimension, initial_vector.ncols())
         for matrix_degree in range(degree + 1):
             total += matrix_coefficients[matrix_degree] * solution[degree - matrix_degree]
         solution.append(total / acb(degree + 1))
+    return solution
+
+
+def _convolution_series(matrices, initial):
+    """按解的依赖顺序分治；仅在左半段已知后向右半段累加卷积。"""
+    dimension = initial.nrows()
+    solution = [acb_mat(initial)]
+    rhs = [matrix * initial for matrix in matrices]
+    kernels = {}
+
+    def solve(left, right):
+        if right - left <= 16:
+            for i in range(left, right):
+                total = rhs[i]
+                for j in range(left, i):
+                    total += matrices[i - j - 1] * solution[j + 1]
+                solution.append(total / (i + 1))
+            return
+        middle = (left + right) // 2
+        solve(left, middle)
+        length = right - left - 1
+        if length not in kernels:
+            kernels[length] = [
+                [acb_poly([matrix[i, k] for matrix in matrices[:length]]) for k in range(dimension)]
+                for i in range(dimension)
+            ]
+        # 左块首项是 Y_{left+1}，右块 rhs[j] 取乘积的 j-left-1 阶。
+        for column in range(initial.ncols()):
+            block = [acb_poly([v[k, column] for v in solution[left + 1:middle + 1]])
+                     for k in range(dimension)]
+            for i, row in enumerate(kernels[length]):
+                product = sum((a * b for a, b in zip(row, block)), acb_poly())
+                for j in range(middle, right):
+                    rhs[j][i, column] += product[j - left - 1]
+        solve(middle, right)
+
+    solve(0, len(matrices))
     return solution
 
 
@@ -81,7 +123,7 @@ def evaluate_vector_series(coefficients: list[acb_mat], delta: acb) -> acb_mat:
     return value
 
 
-_VANDERMONDE_POWER_CACHE: list[tuple[tuple[acb, ...], acb_mat]] = []
+_VANDERMONDE_POWER_CACHE: list[tuple[tuple[acb, ...], acb_mat, int]] = []
 _VANDERMONDE_POWER_CACHE_LIMIT = 8
 _VANDERMONDE_POWER_CACHE_CELLS = 100_000
 
@@ -96,14 +138,15 @@ def _vandermonde_power_matrix(order: int, deltas: Sequence[acb]) -> tuple[acb_ma
     """
 
     for index in range(len(_VANDERMONDE_POWER_CACHE) - 1, -1, -1):
-        cached_deltas, cached_power = _VANDERMONDE_POWER_CACHE[index]
+        cached_deltas, cached_power, precision = _VANDERMONDE_POWER_CACHE[index]
         if (
-            len(cached_deltas) == len(deltas)
+            precision == ctx.prec and cached_power.ncols() == order + 1
+            and len(cached_deltas) == len(deltas)
             and cached_deltas[0] == deltas[0]
             and all(a == b for a, b in zip(cached_deltas, deltas))
         ):
             _VANDERMONDE_POWER_CACHE.pop(index)
-            _VANDERMONDE_POWER_CACHE.append((cached_deltas, cached_power))
+            _VANDERMONDE_POWER_CACHE.append((cached_deltas, cached_power, precision))
             return cached_power, True
     rows = []
     for delta in deltas:
@@ -113,7 +156,7 @@ def _vandermonde_power_matrix(order: int, deltas: Sequence[acb]) -> tuple[acb_ma
         rows.append(row)
     power = acb_mat(rows)
     if len(deltas) * (order + 1) <= _VANDERMONDE_POWER_CACHE_CELLS:
-        _VANDERMONDE_POWER_CACHE.append((tuple(deltas), power))
+        _VANDERMONDE_POWER_CACHE.append((tuple(deltas), power, ctx.prec))
         while (
             len(_VANDERMONDE_POWER_CACHE) > _VANDERMONDE_POWER_CACHE_LIMIT
             or sum(
@@ -139,25 +182,16 @@ def _evaluate_vector_series_vandermonde(
     order = len(coefficients) - 1
     dimension = coefficients[0].nrows()
     column_count = coefficients[0].ncols()
-    power, cached = _vandermonde_power_matrix(order, deltas)
-    stacked = acb_mat(
-        [
-            [cell for matrix_row in coefficient.table() for cell in matrix_row]
-            for coefficient in coefficients
-        ]
-    )
-    product = power * stacked
-    table = product.table()
+    stacked = acb_mat([matrix.entries() for matrix in coefficients])
+    # 幂表与乘积同时驻留；限制单批元素数，不改变点序。
+    batch = max(1, _VANDERMONDE_POWER_CACHE_CELLS // (order + 1 + dimension * column_count))
     values = []
-    for index in range(len(deltas)):
-        flat = table[index]
-        value = acb_mat(
-            [
-                [flat[row * column_count + column].mid() for column in range(column_count)]
-                for row in range(dimension)
-            ]
-        )
-        values.append(value)
+    cached = True
+    for start in range(0, len(deltas), batch):
+        power, hit = _vandermonde_power_matrix(order, deltas[start:start + batch])
+        cached = cached and hit
+        for flat in (power * stacked).table():
+            values.append(acb_mat(dimension, column_count, [v.mid() for v in flat]))
     return values, ("vandermonde_cached" if cached else "vandermonde_fresh")
 
 
@@ -659,14 +693,16 @@ def _transport_ordinary_segment(
     radius_fraction: float,
     sample_count: int | None,
     method_label: str,
+    first_step: dict | None = None,
+    endpoint_only: bool = False,
     extra_report: dict[str, Any] | None = None,
-) -> tuple[acb_mat, dict[str, Any], list[acb_mat]]:
+) -> tuple[acb_mat, dict[str, Any], list[acb_mat] | None]:
     """执行一个普通点 Taylor 段并返回推进后的矢量、段报告与解系数。
 
     单列 ``transport_path`` 与多列 ``_transport_frobenius_boundary_batch`` 共用；
     保存点写入、snapshot 收集和逐列报告由调用方负责。返回的解系数供段内 dense
     output 求值与嵌入式截断认证的前缀求值复用；``PartialFractionSystem`` 走极点
-    状态递推直接得到解系数，不做 Cauchy 采样。
+    状态递推直接得到解系数，不做 Cauchy 采样。仅需端点且延迟回基通过时不返回系数。
     """
 
     unbounded_polynomial = (
@@ -684,10 +720,35 @@ def _transport_ordinary_segment(
             f"{analytic_system.name}: segment {index} leaves its Cauchy disk; refine the path"
         )
     segment_clock = time.perf_counter()
+    delayed = (
+        endpoint_only and first_step is None and order > 1
+        and isinstance(analytic_system, (VertexAffineSystem, VertexSectorSystem))
+        and analytic_system.eigen is not None
+        and not (_b4_blocks_enabled(vector_or_vectors.ncols())
+                 and analytic_system.eigen.source_pieces is not None)
+    )
     if isinstance(analytic_system, (PartialFractionSystem, PolynomialLetterSystem)):
-        solution_coefficients = analytic_system.solution_taylor_coefficients(
-            start, order, vector_or_vectors
-        )
+        if delayed:
+            inverse = analytic_system.eigen.global_v_inverse
+            tail = list(analytic_system._eigen_tail(start, order, vector_or_vectors))
+            endpoint = vector_or_vectors + (inverse * evaluate_vector_series(tail, delta)) * delta
+            # 回基后若相消损及输出位数，用同一组本征系数恢复逐阶物理基求值。
+            bits = ceil(retained_serialization_digits() * log2(10))
+            if all(v.is_finite() and v.rel_accuracy_bits() >= bits for v in endpoint.entries()):
+                solution_coefficients = None
+            else:
+                solution_coefficients = _physical_series(vector_or_vectors, inverse, tail)
+        elif first_step is None:
+            solution_coefficients = analytic_system.solution_taylor_coefficients(
+                start, order, vector_or_vectors
+            )
+        else:
+            # 同一请求的首段初值相同，后续段不能再共享解。
+            if "coefficients" not in first_step:
+                first_step["coefficients"] = analytic_system.solution_taylor_coefficients(
+                    start, first_step["order"], vector_or_vectors
+                )
+            solution_coefficients = first_step["coefficients"][:order + 1]
         method = f"{method_label}_{analytic_system.recurrence_method}"
         reported_sample_count = None
     else:
@@ -702,7 +763,9 @@ def _transport_ordinary_segment(
         )
         method = method_label
         reported_sample_count = sample_count or max(32, 2 * order)
-    result = acb_midpoint_matrix(evaluate_vector_series(solution_coefficients, delta))
+    if solution_coefficients is not None:
+        endpoint = evaluate_vector_series(solution_coefficients, delta)
+    result = acb_midpoint_matrix(endpoint)
     elapsed = time.perf_counter() - segment_clock
     report: dict[str, Any] = {
         "segment_index": index,
@@ -799,7 +862,7 @@ def transport_path(
     dense_points = (
         None if sample_points is None else [acb(value) for value in sample_points]
     )
-    dense_assignments: list[tuple[int | None, acb | None]] = []
+    dense_by_segment: dict[int, list[tuple[int, acb]]] = {}
     if dense_points:
         segment_radii: list[arb | None] = []
         for segment_index, segment_start in enumerate(path[:-1]):
@@ -820,9 +883,10 @@ def transport_path(
                         * arb(str(radius_fraction))
                     )
                 )
-        dense_assignments = _assign_dense_sample_points(
-            dense_points, path, segment_radii
-        )
+        assignments = _assign_dense_sample_points(dense_points, path, segment_radii)
+        for dense_index, (segment_index, local) in enumerate(assignments):
+            if segment_index is not None and local is not None:
+                dense_by_segment.setdefault(segment_index, []).append((dense_index, local))
     patches: list[dict[str, Any]] | None = [] if collect_patches else None
     sample_results: list[dict[str, Any]] = []
     vector, boundary_report = _resolve_transport_boundary(
@@ -914,12 +978,14 @@ def transport_path(
                 patches.append({"segment_index": index, "method": "singular_bridge"})
             continue
 
+        segment_dense = dense_by_segment.get(index - 1, [])
         vector, segment_report, solution_coefficients = _transport_ordinary_segment(
             analytic_system,
             vector,
             start,
             target,
             index,
+            endpoint_only=patches is None and not segment_dense,
             order=order,
             radius_fraction=radius_fraction,
             sample_count=sample_count,
@@ -944,15 +1010,12 @@ def transport_path(
                     "solution_coefficients": solution_coefficients,
                 }
             )
-        segment_dense = [
-            (dense_index, local)
-            for dense_index, (segment_index, local) in enumerate(dense_assignments)
-            if segment_index == index - 1 and local is not None
-        ]
-        dense_values, dense_algorithm = evaluate_vector_series_many(
-            solution_coefficients,
-            [local for _dense_index, local in segment_dense],
-        )
+        dense_values, dense_algorithm = ([], "none")
+        if segment_dense:
+            dense_values, dense_algorithm = evaluate_vector_series_many(
+                solution_coefficients,
+                [local for _dense_index, local in segment_dense],
+            )
         segment_report["dense_evaluation"] = {
             "algorithm": dense_algorithm,
             "point_count": len(segment_dense),
@@ -1178,6 +1241,7 @@ def _transport_frobenius_boundary_batch(
             radius_fraction=radius_fraction,
             sample_count=None,
             method_label="ordinary_taylor_batch",
+            endpoint_only=patches is None,
             extra_report={
                 "column_count": column_count,
                 "letter_fast_path": fast_system is not None,

@@ -29,7 +29,7 @@ class SingularTargetResult:
     tolerance: arb = field(repr=False, compare=False)
 
     def resolve_cancellations(self, reference: SingularTargetResult) -> tuple[SingularTargetResult, SingularTargetResult]:
-        """仅对同一匹配点、同一分支的两阶发散项作数值判零，不改变输运向量。"""
+        """记录衰减项但不删除。匹配点处的数值衰减不能证明奇点处极限有限。"""
         scale = reference.match_norm
         if (reference.report["localBasisOrder"] <= self.report["localBasisOrder"]
                 or self.report["target"] != reference.report["target"]
@@ -58,19 +58,23 @@ class SingularTargetResult:
         if not zeros:
             return self, reference
 
-        def filtered(result):
-            terms = {key: acb_mat(column) for key, column in result.terms.items()}
+        def unresolved(result):
+            # Classify the other terms independently. A surviving pole in the
+            # same component still rules out a finite limit.
+            remaining = {key: acb_mat(column) for key, column in result.terms.items()}
             evidence = []
             for key, row, contribution, ratio in zeros:
-                if key in terms:
-                    terms[key][row, 0] = 0
-                evidence.append([row, str(key[0]), key[1], contribution, ratio])
-            report = {**result.report, "refinementZeroTerms": evidence,
+                remaining[key][row, 0] = 0
+                evidence.append([row, str(key[0]), key[1], contribution, ratio,
+                                 str(result.terms[key][row, 0])])
+            candidate = _classify(remaining, len(result.values), result.tolerance,
+                                  result.match_log, result.match_norm, result.report)
+            rows = {row for _, row, _, _ in zeros if candidate.values[row] != "Infinity"}
+            report = {**candidate.report, "unresolvedTerms": evidence,
                       "relativeContributionThreshold": threshold.str(10)}
-            return _classify(terms, len(result.values), result.tolerance, result.match_log,
-                             result.match_norm, report)
+            return replace(candidate, terms=result.terms, report=report)._unresolved_rows(rows)
 
-        return filtered(self), filtered(reference)
+        return unresolved(self), unresolved(reference)
 
     def checked_against(self, reference: SingularTargetResult) -> SingularTargetResult:
         """两阶之差已覆盖发散项本身时，不能由截断残差断言发散。"""
@@ -87,13 +91,17 @@ class SingularTargetResult:
                     continue
                 if not abs(a - b) < abs(b):
                     unstable.add(row)
+        return self._unresolved_rows(unstable)
+
+    def _unresolved_rows(self, unstable):
         if not unstable:
             return self
         classes = tuple("indeterminate" if i in unstable else c
                         for i, c in enumerate(self.component_classifications))
         values = tuple("Indeterminate" if i in unstable else v for i, v in enumerate(self.values))
         report = {**self.report, "classification": "indeterminate",
-                  "componentClassifications": list(classes), "unstableCoefficientRows": sorted(unstable)}
+                  "componentClassifications": list(classes), "finiteLimit": False,
+                  "unstableCoefficientRows": sorted(unstable)}
         return replace(self, values=values, component_classifications=classes,
                        classification="indeterminate", report=report)
 
@@ -302,6 +310,7 @@ def _classify(terms, dimension, tolerance, match_log, match_norm, report):
     for row in range(dimension):
         limit = constant[row, 0]
         rank = 0 if limit.is_finite() else 4
+        branch_power = False
         for (power, log_degree), column in terms.items():
             if power.is_zero and not log_degree:
                 continue
@@ -311,24 +320,23 @@ def _classify(terms, dimension, tolerance, match_log, match_norm, report):
             if not value.is_finite():
                 rank = 4
             elif value.contains(0):
-                # 含零小球是数值相消证据，不是符号恒等式；宽球不得认证。
+                rank = 4  # Only an exact zero eliminates a divergent term.
                 if abs(value).upper() < tolerance * arb(1).max(abs(limit)):
                     numerical_zeros.append([row, str(power), log_degree, abs(value).upper().str(8)])
-                else:
-                    rank = 4
             elif power.real < 0:
+                branch_power |= bool(power.imag or power.real.q != 1 or log_degree)
                 rank = max(rank, 3)
             elif log_degree:
                 rank = max(rank, 2)
             else:
                 rank = max(rank, 1)
-        component_classes.append(priority[rank])
+        component_classes.append("power_divergence" if rank == 3 and branch_power else priority[rank])
         values.append((limit, "Oscillatory", "Infinity", "Infinity", "Indeterminate")[rank])
-    overall = max(component_classes, key=priority.index)
+    overall = max(component_classes, key=lambda c: 3 if c == "power_divergence" else priority.index(c))
     return SingularTargetResult(
         tuple(values), tuple(component_classes), overall,
         {**report, "classification": overall, "componentClassifications": component_classes,
-         "numericalZeroTerms": numerical_zeros, "finiteLimit": all(not isinstance(v, str) for v in values)},
+         "smallIntervalsContainingZero": numerical_zeros, "finiteLimit": all(not isinstance(v, str) for v in values)},
         terms, match_log, match_norm, tolerance,
     )
 

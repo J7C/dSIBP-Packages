@@ -17,6 +17,7 @@ from flint import acb, acb_mat, acb_poly, arb, ctx
 
 from .core import require_exact_keys
 from .exact_gaussian import (
+    GaussianMatrix,
     GaussianPolynomial,
     GaussianRational,
     gaussian_rational,
@@ -132,6 +133,7 @@ def letter_partial_fraction_system(
         raise ValueError("dimension must be positive")
     if max_degree < 1:
         raise ValueError("max_degree must be at least one")
+    factors = []
     poles: list[acb] = []
     buckets: list[list[list[GaussianRational]]] = []
     for index, record in enumerate(letters):
@@ -149,16 +151,26 @@ def letter_partial_fraction_system(
             roots = isolated_roots(coefficients)
             if roots is None:
                 return None
+            polynomial = GaussianPolynomial.from_coefficients(coefficients).monic()
             for root, multiplicity in roots:
-                position = next(
-                    (existing for existing, pole in enumerate(poles)
-                     if (root - pole).contains(0)),
-                    None,
-                )
-                if position is None:
+                overlaps = [i for i, other in enumerate(poles) if root.overlaps(other)]
+                if not overlaps:
                     poles.append(root)
+                    factors.append(polynomial)
                     buckets.append(_zero_matrix(dimension))
                     position = len(poles) - 1
+                else:
+                    # Overlap alone is insufficient. Require a common exact
+                    # factor and a unique root of it in the intersection.
+                    if len(overlaps) != 1:
+                        raise ValueError("unresolved pole cluster; increase working precision")
+                    position = overlaps[0]
+                    common = polynomial.gcd(factors[position])
+                    shared = isolated_roots(common.coefficients()) if common.degree > 0 else []
+                    if shared is None or sum(r.overlaps(root) and r.overlaps(poles[position])
+                                             for r, _ in shared) != 1:
+                        raise ValueError("unresolved pole separation; increase working precision")
+                    factors[position] = common
                 target = buckets[position]
                 for _ in range(multiplicity):
                     for row in range(dimension):
@@ -206,6 +218,29 @@ def letter_system_matches_reference(
     return True
 
 
+def polynomial_letter_system(letters, dimension, singularities):
+    """合并只差常因子的多项式；路径距离仍使用原有理系统的奇点。"""
+    from .polynomial_letters import PolynomialLetterSystem
+
+    terms = {}
+    for index, record in enumerate(letters):
+        label = f"letter {index}"
+        require_exact_keys(record, {"numerator", "denominator", "residue"}, label)
+        numerator, denominator = _letter_coefficients(record, label)
+        if all(v.is_zero for v in denominator):
+            raise ZeroDivisionError(f"{label} denominator is the zero polynomial")
+        matrix = GaussianMatrix.from_records(_letter_matrix(record, dimension, label))
+        if not any(not v.is_zero for v in numerator) or matrix.is_zero:
+            continue
+        for polynomial, sign in ((numerator, 1), (denominator, -1)):
+            if len(polynomial) > 1:
+                key = tuple(v / polynomial[-1] for v in polynomial)
+                value = matrix * sign
+                terms[key] = terms[key] + value if key in terms else value
+    return PolynomialLetterSystem(tuple((p, r) for p, r in terms.items() if not r.is_zero),
+                                  dimension, tuple(singularities))
+
+
 def letter_regular_singular_system(
     letters: Sequence[dict[str, Any]],
     dimension: int,
@@ -225,11 +260,18 @@ def letter_regular_singular_system(
     通分与降阶判定。
     """
 
-    if dimension <= 0:
-        raise ValueError("dimension must be positive")
     if series_order <= 0:
         raise ValueError("series_order must be positive")
+    return _letter_local_system(letters, dimension, point, series_order, allow_ordinary, name)
+
+
+def _letter_local_system(letters, dimension, point, series_order=0, allow_ordinary=False,
+                         name="letter-regular-singular-system") -> RegularSingularSystem:
+    """内部求解只需留数与去零因子后的多项式，显式请求才装配解析矩阵表。"""
+    if dimension <= 0:
+        raise ValueError("dimension must be positive")
     center = gaussian_rational(point)
+    history_terms = []
     residue_records = _zero_matrix(dimension)
     regular_records = [
         _zero_matrix(dimension) for _ in range(series_order)
@@ -261,12 +303,17 @@ def letter_regular_singular_system(
         local_denominator = GaussianPolynomial.from_coefficients(
             shifted_denominator.coefficients()[denominator_order:]
         )
-        numerator_series = series_quotient(
-            local_numerator.derivative(), local_numerator, series_order
-        )
-        denominator_series = series_quotient(
-            local_denominator.derivative(), local_denominator, series_order
-        )
+        matrix = GaussianMatrix.from_records(residue)
+        for local, weight in ((local_numerator, matrix), (local_denominator, -matrix)):
+            if local.degree > 0:
+                history_terms.append((tuple(local.coefficients()), weight))
+        if series_order:
+            numerator_series = series_quotient(
+                local_numerator.derivative(), local_numerator, series_order
+            )
+            denominator_series = series_quotient(
+                local_denominator.derivative(), local_denominator, series_order
+            )
         net_power = GaussianRational(numerator_order - denominator_order)
         for row in range(dimension):
             for column in range(dimension):
@@ -290,6 +337,7 @@ def letter_regular_singular_system(
         residue_records,
         tuple([list(row) for row in matrix] for matrix in regular_records),
         name=f"{name}-at-{center}",
+        polynomial_letters=tuple(history_terms),
     )
 
 

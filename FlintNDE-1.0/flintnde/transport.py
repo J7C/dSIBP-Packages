@@ -23,10 +23,13 @@ from flint import acb, acb_mat, acb_poly, arb
 from .boundary import ExponentialBoundary, FrobeniusBoundary
 from .core import (
     acb_midpoint_matrix,
+    matrix_norm_inf,
     relative_difference_inf,
     retained_serialization_digits,
 )
-from .letters import letter_partial_fraction_system
+from .letters import letter_partial_fraction_system, polynomial_letter_system
+from .pole_history import PoleHistorySystem
+from .polynomial_letters import PolynomialLetterSystem
 from .local_solutions import (
     build_letter_local_solution_basis,
     build_local_solution_basis,
@@ -51,12 +54,52 @@ def vector_taylor_coefficients(
     dimension = matrix_coefficients[0].nrows()
     if initial_vector.nrows() != dimension or initial_vector.ncols() < 1:
         raise ValueError("initial vector dimension mismatch")
+    order = len(matrix_coefficients)
+    if (dimension <= 2 and order >= 128) or (dimension <= 8 and order >= 256):
+        return _convolution_series(matrix_coefficients, initial_vector)
     solution = [acb_mat(initial_vector)]
     for degree in range(len(matrix_coefficients)):
         total = acb_mat(dimension, initial_vector.ncols())
         for matrix_degree in range(degree + 1):
             total += matrix_coefficients[matrix_degree] * solution[degree - matrix_degree]
         solution.append(total / acb(degree + 1))
+    return solution
+
+
+def _convolution_series(matrices, initial):
+    """按解的依赖顺序分治；仅在左半段已知后向右半段累加卷积。"""
+    dimension = initial.nrows()
+    solution = [acb_mat(initial)]
+    rhs = [matrix * initial for matrix in matrices]
+    kernels = {}
+
+    def solve(left, right):
+        if right - left <= 16:
+            for i in range(left, right):
+                total = rhs[i]
+                for j in range(left, i):
+                    total += matrices[i - j - 1] * solution[j + 1]
+                solution.append(total / (i + 1))
+            return
+        middle = (left + right) // 2
+        solve(left, middle)
+        length = right - left - 1
+        if length not in kernels:
+            kernels[length] = [
+                [acb_poly([matrix[i, k] for matrix in matrices[:length]]) for k in range(dimension)]
+                for i in range(dimension)
+            ]
+        # 左块首项是 Y_{left+1}，右块 rhs[j] 取乘积的 j-left-1 阶。
+        for column in range(initial.ncols()):
+            block = [acb_poly([v[k, column] for v in solution[left + 1:middle + 1]])
+                     for k in range(dimension)]
+            for i, row in enumerate(kernels[length]):
+                product = sum((a * b for a, b in zip(row, block)), acb_poly())
+                for j in range(middle, right):
+                    rhs[j][i, column] += product[j - left - 1]
+        solve(middle, right)
+
+    solve(0, len(matrices))
     return solution
 
 
@@ -88,8 +131,7 @@ def evaluate_vector_series_many(
 ) -> tuple[list[acb_mat], str]:
     """批量计算同一 Taylor 向量多项式。
 
-    同一输运节点覆盖的局部坐标按分量交给 FLINT ``acb_poly.evaluate``；大桶使用
-    子积树/余数树快速多点求值，小桶使用 Horner，避免树构造固定开销。
+    多分量大桶分批共享幂矩阵；其余按分量使用 FLINT 多点求值或 Horner。
     """
 
     if not coefficients:
@@ -105,6 +147,22 @@ def evaluate_vector_series_many(
         for coefficient in coefficients
     ):
         raise ValueError("solution coefficient matrices must have one common shape")
+    # 多分量共享局部幂；按块限制临时幂表，避免大网格占满内存。
+    if (len(deltas) >= fast_threshold and dimension * column_count >= 8
+            and len(coefficients) * dimension * column_count <= 262144):
+        stacked = acb_mat([matrix.entries() for matrix in coefficients])
+        values = []
+        batch = max(1, 65536 // (len(coefficients) + dimension * column_count))
+        for offset in range(0, len(deltas), batch):
+            powers = []
+            for delta in deltas[offset:offset + batch]:
+                row = [acb(1)]
+                for _ in range(1, len(coefficients)):
+                    row.append(row[-1] * delta)
+                powers.append(row)
+            for row in (acb_mat(powers) * stacked).tolist():
+                values.append(acb_mat(dimension, column_count, [v.mid() for v in row]))
+        return values, "vandermonde"
     algorithm = "fast" if len(deltas) >= fast_threshold else "iter"
     values = [acb_mat(dimension, column_count) for _ in deltas]
     for row in range(dimension):
@@ -205,7 +263,7 @@ def build_straight_path(
             return points
         radius = system.nearest_singularity_distance(current)
         proposed = radius * arb(str(step_fraction))
-        step = remaining if float(remaining.mid()) <= float(proposed.mid()) else proposed
+        step = remaining if remaining.mid() <= proposed.mid() else proposed
         current = acb(target) if step is remaining else current + unit * step
         points.append(acb(current))
         if abs(target - current).contains(0):
@@ -559,8 +617,82 @@ def _singular_initialization_report(
     return report
 
 
+def _local_radius(value: acb_mat) -> arb:
+    """Maximum row sum of radii, relative to the column/matrix norm."""
+    radius = arb(0)
+    for i in range(value.nrows()):
+        radius = radius.max(sum((value[i, j].rad() for j in range(value.ncols())), arb(0)))
+    norm = matrix_norm_inf(value)
+    if norm.contains(0):
+        return arb(0) if radius.is_zero() else arb.pos_inf()
+    return (radius / norm).upper()
+
+
+def _point_difference(low, high):
+    if matrix_norm_inf(high).contains(0):
+        return matrix_norm_inf(low - high)
+    return relative_difference_inf(low, high)
+
+
+def _formal_passed(reports):
+    for segment in reports:
+        evaluation = segment.get("local_evaluation") or {}
+        for record in (evaluation, evaluation.get("incoming"), evaluation.get("outgoing")):
+            if record and record.get("formal_accuracy_checks_passed") is False:
+                return False
+    return True
+
+
+def _check_outputs(result, reference_samples, target):
+    """Combine the order comparison at all nodes and samples with local diagnostics."""
+    nodes = zip(result["primary_snapshots"][1:], result["reference_snapshots"][1:], strict=True)
+    worst = arb(0)
+    location = None
+
+    def include(delta, point):
+        nonlocal worst, location
+        if location is None or delta.upper() > worst.upper():
+            location = point
+        worst = worst.max(delta)
+
+    for index, (low, high) in enumerate(nodes, 1):
+        include(_point_difference(low, high), {"node": index})
+    samples = result.get("sample_results", [])
+    for low, high in zip(samples, reference_samples, strict=True):
+        if low["coordinate"] != high["coordinate"]:
+            raise ValueError("primary and reference sample coordinates differ")
+        delta = _point_difference(low["value"], high["value"])
+        low["order_difference"] = delta.str(retained_serialization_digits())
+        include(delta, {"sample": low["coordinate"]})
+    reports = result["primary_segments"] + result["reference_segments"]
+    radius = arb(0)
+    for segment in reports:
+        radius = radius.max(arb(segment.get("local_relative_radius", "0")))
+    formal_ok = _formal_passed(reports)
+    guard = arb(0)
+    for segment in result["reference_segments"]:
+        guard = guard.max(arb(segment.get("extra_order_difference", "0")))
+    endpoint = result["relative_difference_inf"]
+    if endpoint is not None:
+        worst = worst.max(endpoint)
+    result.update(
+        comparison_scope="path nodes and requested samples",
+        checked_output_count=len(result["primary_snapshots"]) - 1 + len(samples),
+        max_output_difference=worst.str(retained_serialization_digits()),
+        worst_output=location,
+        max_local_relative_radius=radius.str(retained_serialization_digits()),
+        extra_order_difference=guard.str(retained_serialization_digits()),
+        formal_accuracy_checks_passed=formal_ok,
+        working_precision_adequate=None if target is None else bool(radius < target),
+        target_relative_error_met=None if target is None else bool(
+            endpoint is not None and formal_ok and worst < target and radius < target and guard < target
+        ),
+    )
+    return result
+
+
 def _transport_ordinary_segment(
-    analytic_system: AnalyticMatrixSystem | PartialFractionSystem,
+    analytic_system: AnalyticMatrixSystem | PartialFractionSystem | PolynomialLetterSystem,
     vector_or_vectors: acb_mat,
     start: acb,
     target: acb,
@@ -570,6 +702,7 @@ def _transport_ordinary_segment(
     radius_fraction: float,
     sample_count: int | None,
     method_label: str,
+    first_step: dict | None = None,
     extra_report: dict[str, Any] | None = None,
 ) -> tuple[acb_mat, dict[str, Any], list[acb_mat]]:
     """执行一个普通点 Taylor 段并返回推进后的矢量、段报告与解系数。
@@ -581,7 +714,7 @@ def _transport_ordinary_segment(
     """
 
     unbounded_polynomial = (
-        isinstance(analytic_system, PartialFractionSystem) and not analytic_system.poles
+        isinstance(analytic_system, (PartialFractionSystem, PolynomialLetterSystem)) and not analytic_system.poles
     )
     nearest = (
         None
@@ -590,16 +723,29 @@ def _transport_ordinary_segment(
     )
     radius = None if nearest is None else acb(nearest * arb(str(radius_fraction)))
     delta = target - start
-    if radius is not None and float(abs(delta).mid()) >= float(abs(radius).mid()):
+    if radius is not None and not abs(delta) < abs(radius):
         raise ValueError(
             f"{analytic_system.name}: segment {index} leaves its Cauchy disk; refine the path"
         )
     segment_clock = time.perf_counter()
-    if isinstance(analytic_system, PartialFractionSystem):
-        solution_coefficients = analytic_system.solution_taylor_coefficients(
-            start, order, vector_or_vectors
-        )
-        method = f"{method_label}_pole_recurrence"
+    if isinstance(analytic_system, (PartialFractionSystem, PoleHistorySystem, PolynomialLetterSystem)):
+        if first_step is None:
+            solution_coefficients = analytic_system.solution_taylor_coefficients(
+                start, order, vector_or_vectors
+            )
+        else:
+            # 同一请求的首段初值相同，后续段不能再共享解。
+            if "coefficients" not in first_step:
+                first_step["coefficients"] = analytic_system.solution_taylor_coefficients(
+                    start, first_step["order"], vector_or_vectors
+                )
+            solution_coefficients = first_step["coefficients"][:order + 1]
+        suffix = "pole_recurrence"
+        if isinstance(analytic_system, PoleHistorySystem):
+            suffix = "factor_history_recurrence"
+        elif isinstance(analytic_system, PolynomialLetterSystem):
+            suffix = analytic_system.recurrence_method
+        method = f"{method_label}_{suffix}"
         reported_sample_count = None
     else:
         matrix_coefficients = analytic_system.taylor_matrix_coefficients(
@@ -613,7 +759,9 @@ def _transport_ordinary_segment(
         )
         method = method_label
         reported_sample_count = sample_count or max(32, 2 * order)
-    result = acb_midpoint_matrix(evaluate_vector_series(solution_coefficients, delta))
+    evaluated = evaluate_vector_series(solution_coefficients, delta)
+    radius_before_restart = _local_radius(evaluated)
+    result = acb_midpoint_matrix(evaluated)
     elapsed = time.perf_counter() - segment_clock
     report: dict[str, Any] = {
         "segment_index": index,
@@ -627,8 +775,25 @@ def _transport_ordinary_segment(
             None if nearest is None else radius_fraction
         ),
         "entire_polynomial_connection": nearest is None,
+        "midpoint_restart": True,
+        "local_relative_radius": radius_before_restart.str(retained_serialization_digits()),
         "elapsed_seconds": elapsed,
     }
+    if isinstance(analytic_system, PartialFractionSystem):
+        # A degree-d matrix may first enter the solution at degree d+1.
+        # Also probe the next two powers if the last term vanishes by parity.
+        degree = analytic_system.polynomial_degree
+        if degree >= order or (order > 1 and all(x.is_zero() for x in solution_coefficients[-1].entries())
+                               and any(not x.is_zero() for x in solution_coefficients[-2].entries())):
+            check_order = max(order + 2, degree + 1)
+            if check_order - order > 512:
+                report["extra_order_difference"] = "+inf"
+            else:
+                extended = analytic_system.solution_taylor_coefficients(start, check_order, vector_or_vectors)
+                probe = evaluate_vector_series(extended, delta)
+                report["extra_order_difference"] = _point_difference(evaluated, probe).str(
+                    retained_serialization_digits())
+                report["extra_order"] = check_order
     if extra_report:
         report.update(extra_report)
     return result, report, solution_coefficients
@@ -663,6 +828,8 @@ def transport_path(
     ``{"sample_results": [...], "patches": [...] | None}``；否则保持既有三返回値。
     """
 
+    if hasattr(path, "_working_system"):
+        path.validate_system(system)
     path, save_requests = _transport_points_and_save_requests(path)
     if len(path) < 2:
         raise ValueError("transport path needs at least two points")
@@ -888,7 +1055,7 @@ def transport_path(
     _write_singular_target_request(writer, save_requests, path, vector, order)
     if writer is not None:
         writer.finalize()
-    if dense_points or patches is not None:
+    if dense_points is not None or patches is not None:
         return (
             snapshots,
             reports,
@@ -981,7 +1148,7 @@ def _transport_frobenius_boundary_batch(
     collect_patches: bool = False,
     numerical_roots: Sequence[Any] | None = None,
     numerical_precision_digits: int | None = None,
-    fast_system: PartialFractionSystem | None = None,
+    fast_system: PartialFractionSystem | PolynomialLetterSystem | None = None,
     fast_letters: Sequence[dict[str, Any]] | None = None,
 ) -> tuple[
     list[acb_mat], list[dict[str, Any]], list[dict[str, Any]], float,
@@ -996,6 +1163,8 @@ def _transport_frobenius_boundary_batch(
     局部基走数值 Frobenius 路线。
     """
 
+    if hasattr(path, "_working_system"):
+        path.validate_system(system)
     path, save_requests = _transport_points_and_save_requests(path)
     if save_requests:
         raise NotImplementedError("Frobenius batch does not yet support save points")
@@ -1180,6 +1349,12 @@ def transport_frobenius_boundaries_refined(
         fast_system = letter_partial_fraction_system(
             fast_letters, system.dimension
         )
+        if fast_system is None and getattr(path, "_working_system", None) is system:
+            inventory = system.singularity_inventory()
+            if all(record.location is not None for record in inventory.finite):
+                fast_system = polynomial_letter_system(
+                    fast_letters, system.dimension, [record.location for record in inventory.finite]
+                )
     requested_certification_mode = certification_mode
     singular_boundary_forced_certified = certification_mode == "embedded"
     if singular_boundary_forced_certified:
@@ -1279,10 +1454,15 @@ def transport_frobenius_boundaries_refined(
             "primary_seconds": primary[3],
             "reference_seconds": reference[3],
         }
-    meets_target = [
-        None if accuracy_target is None else bool(difference < accuracy_target)
-        for difference in differences
-    ]
+    column_checks = []
+    for col, difference in enumerate(differences):
+        check = {"relative_difference_inf": difference}
+        for chain in ("primary", "reference"):
+            check[chain + "_snapshots"] = [_matrix_column(x, col) for x in result[chain + "_snapshots"]]
+            check[chain + "_segments"] = result[chain + "_segments"]
+        column_checks.append(_check_outputs(check, [], accuracy_target))
+    meets_target = [check["target_relative_error_met"] for check in column_checks]
+    result["max_output_differences"] = [check["max_output_difference"] for check in column_checks]
     if any(value is False for value in meets_target):
         warnings.warn(
             "NDE batch refinement accuracy warning; results retained",
@@ -1322,7 +1502,7 @@ def transport_path_refined(
     certification_mode: str = "certified",
     sample_points: list[Any] | None = None,
 ) -> dict[str, Any]:
-    """输运并认证末点精度。
+    """计算两阶结果，比较路径节点及全部段内采样点。
 
     ``certification_mode="certified"``（缺省）运行独立双链。用户结果、dense sample
     和保存点均来自 ``primary_order`` 主链；``reference_order`` 链只用于精度核验。
@@ -1451,7 +1631,7 @@ def transport_path_refined(
                 "target_relative_error_met": meets_target,
             }
         )
-        return result
+        return _check_outputs(result, extra["sample_results"], accuracy_target)
 
     primary = transport_path(
         system,
@@ -1475,6 +1655,7 @@ def transport_path_refined(
         radius_fraction=radius_fraction,
         target_relative_error=accuracy_target,
         write_save_points=False,
+        sample_points=sample_points,
     )
     difference = relative_difference_inf(primary[0][-1], reference[0][-1])
     meets_target = None if accuracy_target is None else bool(difference < accuracy_target)
@@ -1506,4 +1687,5 @@ def transport_path_refined(
     }
     if sample_points is not None:
         result["sample_results"] = primary[3]["sample_results"]
-    return result
+    return _check_outputs(result, reference[3]["sample_results"] if sample_points is not None else [],
+                          accuracy_target)

@@ -267,6 +267,14 @@ class TensorDLogSystem:
             self._blocks[cache_key] = result
         return self._blocks[cache_key]
 
+    _actions: dict = field(default_factory=dict, init=False, repr=False, compare=False)
+
+    def contribution_entries(self, contribution: TensorContribution):
+        """仅在本系统内共享精确算子；各段仍独立计算极点、分支和解。"""
+        if contribution not in self._actions:
+            self._actions[contribution] = self.residue_entries((contribution,))
+        return self._actions[contribution]
+
     def residue_entries(
         self,
         contributions: Iterable[TensorContribution],

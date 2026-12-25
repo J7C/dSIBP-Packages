@@ -508,143 +508,91 @@ void sparse_pole_accumulate(
 
 // ---------- 数值内核 ----------
 
-// 极点状态递推：解 Taylor 系数 solution[0..order]，cols 列初值并排放在 v0。
-// 镜像 PartialFractionSystem.solution_taylor_coefficients 的运算序列。
-// 留数累加按 system.use_sparse 分派：sparse 为 CSR 非零元跳乘（state 只在
-// state_rows 行上推进），dense 为 acb_mat_mul+acb_mat_add（全行推进）。
-std::vector<std::unique_ptr<AcbMat>> pole_recurrence(
-    const SegmentSystem& system, const acb_t center, long order, const acb_mat_t v0,
-    long ragged_stop = -1) {
+// 同一段的单列首步与参考尾列共用存储；双列只在初值分叉后分配。
+struct PoleBuffers {
+    std::vector<std::unique_ptr<AcbMat>> states;
+    AcbMat total, product;
+
+    PoleBuffers(const SegmentSystem& system, long columns)
+        : states(system.poles.size()), total(system.dimension, columns),
+          product(system.dimension, columns) {
+        for (size_t j = 0; j < states.size(); ++j)
+            if (!system.sparse_residues[j].empty())
+                states[j] = std::make_unique<AcbMat>(system.dimension, columns);
+    }
+};
+
+struct PoleWorkspace {
+    std::vector<Acb> offsets;
+    Acb difference;
+    PoleBuffers single;
+    std::unique_ptr<PoleBuffers> pair;
+    std::vector<std::unique_ptr<AcbMat>> solution;
+
+    explicit PoleWorkspace(const SegmentSystem& system)
+        : offsets(system.poles.size()), single(system, 1) {}
+};
+
+// 每个中心从零极点状态开始；切换到尾列时直接读双列的参考分量。
+void pole_recurrence(
+    PoleWorkspace& work, const SegmentSystem& system, const acb_t center,
+    long order, const acb_mat_t v0, long ragged_stop = -1) {
     const long dimension = system.dimension;
     const long columns = acb_mat_ncols(v0);
-    const size_t pole_count = system.poles.size();
-    // ragged_stop：0 号列只需要到该阶（含）的系数块（前缀性质：主链前缀）。
-    // 尾部阶（degree+1 > ragged_stop）不再推进/相乘 0 号列，改用 1 列临时量。
-    const bool ragged =
-        ragged_stop >= 0 && columns >= 2 && ragged_stop < order;
-    std::vector<std::unique_ptr<Acb>> offsets(pole_count);
-    for (size_t j = 0; j < pole_count; ++j) {
-        offsets[j].reset(new Acb());
-        acb_sub(offsets[j]->value, system.poles[j]->value, center, prec());
-        if (acb_contains_zero(offsets[j]->value)) {
+    if (columns == 2 && !work.pair)
+        work.pair = std::make_unique<PoleBuffers>(system, 2);
+    PoleBuffers& initial = columns == 2 ? *work.pair : work.single;
+    for (size_t j = 0; j < system.poles.size(); ++j) {
+        acb_sub(work.offsets[j].value, system.poles[j]->value, center, prec());
+        if (acb_contains_zero(work.offsets[j].value))
             throw std::runtime_error(
                 "expansion center coincides with a pole; use local singular data");
+        if (initial.states[j]) acb_mat_zero(initial.states[j]->matrix);
+    }
+    const bool ragged = columns == 2 && ragged_stop >= 0 && ragged_stop < order;
+    auto& solution = work.solution;
+    if (solution.empty() || solution.front()->ncols() != columns) {
+        solution.resize(order + 1);
+        for (long k = 0; k <= order; ++k) {
+            const long width = ragged && k > ragged_stop ? 1 : columns;
+            if (!solution[k] || solution[k]->ncols() != width)
+                solution[k] = std::make_unique<AcbMat>(dimension, width);
         }
     }
-    std::vector<std::unique_ptr<AcbMat>> states(pole_count);
-    for (auto& state : states) state.reset(new AcbMat(dimension, columns));
-    std::vector<std::unique_ptr<AcbMat>> solution(order + 1);
-    solution[0].reset(new AcbMat(v0));
-    AcbMat total(dimension, columns);
-    AcbMat dense_workspace(dimension, columns);  // dense 内核乘积临时量
-    // 尾部单列工作区：states_tail[j] 为各极点第 1 列状态，宽 1。
-    std::vector<std::unique_ptr<AcbMat>> states_tail;
-    AcbMat total_tail(dimension, 1);
-    AcbMat dense_workspace_tail(dimension, 1);
-    acb_t difference;
-    acb_init(difference);
+    acb_mat_set(solution[0]->matrix, v0);
     for (long degree = 0; degree < order; ++degree) {
         const bool tail = ragged && degree >= ragged_stop;
-        if (tail && states_tail.empty()) {
-            states_tail.resize(pole_count);
-            for (size_t j = 0; j < pole_count; ++j) {
-                const SparseResidue& sparse = system.sparse_residues[j];
-                if (sparse.empty()) continue;
-                states_tail[j].reset(new AcbMat(dimension, 1));
-                if (system.use_sparse) {
-                    // 只拷贝该极点会读到的行；其余行从不被读取。
-                    for (long row : sparse.state_rows) {
-                        acb_set(acb_mat_entry(states_tail[j]->matrix, row, 0),
-                                acb_mat_entry(states[j]->matrix, row, 1));
-                    }
-                } else {
-                    for (long row = 0; row < dimension; ++row) {
-                        acb_set(acb_mat_entry(states_tail[j]->matrix, row, 0),
-                                acb_mat_entry(states[j]->matrix, row, 1));
-                    }
-                }
-            }
-        }
-        if (tail) {
-            acb_mat_zero(total_tail.matrix);
-            for (size_t j = 0; j < pole_count; ++j) {
-                const SparseResidue& sparse = system.sparse_residues[j];
-                if (sparse.empty()) continue;  // 全零留数极点无贡献
-                AcbMat& state = *states_tail[j];
-                if (system.use_sparse) {
-                    for (long row : sparse.state_rows) {
-                        acb_sub(difference,
-                                acb_mat_entry(state.matrix, row, 0),
-                                acb_mat_entry(solution[degree]->matrix, row, 1), prec());
-                        acb_div(acb_mat_entry(state.matrix, row, 0),
-                                difference, offsets[j]->value, prec());
-                    }
-                    sparse_pole_accumulate(total_tail.matrix, sparse, state.matrix);
-                } else {
-                    for (long row = 0; row < dimension; ++row) {
-                        acb_sub(difference,
-                                acb_mat_entry(state.matrix, row, 0),
-                                acb_mat_entry(solution[degree]->matrix, row, 1), prec());
-                        acb_div(acb_mat_entry(state.matrix, row, 0),
-                                difference, offsets[j]->value, prec());
-                    }
-                    acb_mat_mul(dense_workspace_tail.matrix,
-                                system.residues[j]->matrix, state.matrix, prec());
-                    acb_mat_add(total_tail.matrix, total_tail.matrix,
-                                dense_workspace_tail.matrix, prec());
-                }
-            }
-            solution[degree + 1].reset(new AcbMat(dimension, columns));
-            acb_mat_zero(solution[degree + 1]->matrix);
-            for (long row = 0; row < dimension; ++row) {
-                acb_div_ui(acb_mat_entry(solution[degree + 1]->matrix, row, 1),
-                           acb_mat_entry(total_tail.matrix, row, 0),
-                           static_cast<ulong>(degree + 1), prec());
-            }
-            continue;
-        }
-        acb_mat_zero(total.matrix);
-        for (size_t j = 0; j < pole_count; ++j) {
+        const long first = tail && degree == ragged_stop ? 1 : 0;
+        PoleBuffers& out = tail ? work.single : initial;
+        PoleBuffers& in = first ? initial : out;
+        const long width = tail ? 1 : columns;
+        acb_mat_zero(out.total.matrix);
+        for (size_t j = 0; j < system.poles.size(); ++j) {
             const SparseResidue& sparse = system.sparse_residues[j];
-            if (sparse.empty()) continue;  // 全零留数极点无贡献
-            AcbMat& state = *states[j];
+            if (sparse.empty()) continue;
+            AcbMat& state = *out.states[j];
+            const AcbMat& previous = *in.states[j];
+            auto advance = [&](long row) {
+                for (long col = 0; col < width; ++col) {
+                    acb_sub(work.difference.value, previous.at(row, first + col),
+                            solution[degree]->at(row, first + col), prec());
+                    acb_div(state.at(row, col), work.difference.value, work.offsets[j].value, prec());
+                }
+            };
             if (system.use_sparse) {
-                for (long row : sparse.state_rows) {
-                    for (long col = 0; col < columns; ++col) {
-                        acb_sub(difference,
-                                acb_mat_entry(state.matrix, row, col),
-                                acb_mat_entry(solution[degree]->matrix, row, col), prec());
-                        acb_div(acb_mat_entry(state.matrix, row, col),
-                                difference, offsets[j]->value, prec());
-                    }
-                }
-                sparse_pole_accumulate(total.matrix, sparse, state.matrix);
+                for (long row : sparse.state_rows) advance(row);
+                sparse_pole_accumulate(out.total.matrix, sparse, state.matrix);
             } else {
-                for (long row = 0; row < dimension; ++row) {
-                    for (long col = 0; col < columns; ++col) {
-                        acb_sub(difference,
-                                acb_mat_entry(state.matrix, row, col),
-                                acb_mat_entry(solution[degree]->matrix, row, col), prec());
-                        acb_div(acb_mat_entry(state.matrix, row, col),
-                                difference, offsets[j]->value, prec());
-                    }
-                }
-                acb_mat_mul(dense_workspace.matrix,
-                            system.residues[j]->matrix, state.matrix, prec());
-                acb_mat_add(total.matrix, total.matrix, dense_workspace.matrix, prec());
+                for (long row = 0; row < dimension; ++row) advance(row);
+                acb_mat_mul(out.product.matrix, system.residues[j]->matrix, state.matrix, prec());
+                acb_mat_add(out.total.matrix, out.total.matrix, out.product.matrix, prec());
             }
         }
-        solution[degree + 1].reset(new AcbMat(dimension, columns));
-        for (long row = 0; row < dimension; ++row) {
-            for (long col = 0; col < columns; ++col) {
-                acb_div_ui(acb_mat_entry(solution[degree + 1]->matrix, row, col),
-                           acb_mat_entry(total.matrix, row, col),
+        for (long row = 0; row < dimension; ++row)
+            for (long col = 0; col < width; ++col)
+                acb_div_ui(solution[degree + 1]->at(row, col), out.total.at(row, col),
                            static_cast<ulong>(degree + 1), prec());
-            }
-        }
     }
-    acb_clear(difference);
-    return solution;
 }
 
 // Horner 求值（单列提取）：按列取级数系数，value = value*delta + c。
@@ -652,18 +600,19 @@ void horner_evaluate_column(
     const std::vector<std::unique_ptr<AcbMat>>& coefficients, long count, long column,
     const acb_t delta, acb_mat_t out) {
     const long rows = coefficients[0]->nrows();
+    auto slot = [&](long k) { return acb_mat_ncols(coefficients[k]->matrix) == 1 ? 0L : column; };
     acb_t product;
     acb_init(product);
     for (long row = 0; row < rows; ++row) {
         acb_set(acb_mat_entry(out, row, 0),
-                acb_mat_entry(coefficients[count - 1]->matrix, row, column));
+                acb_mat_entry(coefficients[count - 1]->matrix, row, slot(count - 1)));
     }
     for (long degree = count - 2; degree >= 0; --degree) {
         for (long row = 0; row < rows; ++row) {
             acb_mul(product, acb_mat_entry(out, row, 0), delta, prec());
             acb_add(acb_mat_entry(out, row, 0),
                     product,
-                    acb_mat_entry(coefficients[degree]->matrix, row, column), prec());
+                    acb_mat_entry(coefficients[degree]->matrix, row, slot(degree)), prec());
         }
     }
     acb_clear(product);
@@ -825,7 +774,9 @@ SegmentOutcome run_transport(
     outcome.node_count = node_count;
     RadiusGuard guard;
     Clock::time_point kernel_start = Clock::now();
-    bool chains_coincide = true;
+    PoleWorkspace work(job.system);
+    const auto& coefficients = work.solution;
+    bool chains_coincide = acb_mat_equal(primary.matrix, reference.matrix);
     for (long index = 0; index < node_count - 1; ++index) {
         acb_srcptr start =
             index == 0 ? job.start->value : job.points[index - 1]->value;
@@ -833,8 +784,7 @@ SegmentOutcome run_transport(
         outcome.step_ratios.push_back(
             guard.check(job.system, start, target, radius_fraction, index));
         if (chains_coincide) {
-            auto coefficients =
-                pole_recurrence(job.system, start, reference_order, primary.matrix);
+            pole_recurrence(work, job.system, start, reference_order, primary.matrix);
             horner_evaluate_column(
                 coefficients, primary_order + 1, 0, guard.delta, primary.matrix);
             horner_evaluate_column(
@@ -846,8 +796,8 @@ SegmentOutcome run_transport(
                 acb_set(acb_mat_entry(pair.matrix, row, 1),
                         acb_mat_entry(reference.matrix, row, 0));
             }
-            auto coefficients = pole_recurrence(
-                job.system, start, reference_order, pair.matrix, primary_order);
+            pole_recurrence(
+                work, job.system, start, reference_order, pair.matrix, primary_order);
             horner_evaluate_column(
                 coefficients, primary_order + 1, 0, guard.delta, primary.matrix);
             horner_evaluate_column(

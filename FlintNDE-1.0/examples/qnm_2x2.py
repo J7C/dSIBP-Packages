@@ -17,7 +17,7 @@ import warnings
 from pathlib import Path
 from typing import Any
 
-from flint import acb, acb_mat
+from flint import acb, acb_mat, arb
 
 
 # 独立复制 example 时只需让该路径指向已安装源码或删除本段后使用正式安装。
@@ -523,6 +523,15 @@ def run_frequency(
             "infinity_to_match": len(infinity_path),
         },
         "horizon_allowed_u_at_x_match": _complex_record(h_allowed[0, 0]),
+        "ordinary_methods": sorted({
+            segment["method"]
+            for run in (horizon_allowed, horizon_forbidden, infinity_allowed, infinity_forbidden)
+            for segment in run["primary_segments"] if segment["method"].startswith("ordinary_taylor")
+        }),
+        "reference_checks_passed": all(
+            error < arb(TARGET_RELATIVE_ERROR) for error in
+            (outgoing_local_error, incoming_local_error, nearby_out_error, nearby_in_error)
+        ),
         "transport_refinement_maximum": max(
             float(record["relative_difference_midpoint"])
             for record in (
@@ -669,19 +678,15 @@ def run_curve(
             {"value": snapshot, "evaluation_algorithm": "node_snapshot"},
         )
     samples = []
-    max_relative_radius = 0.0
+    values_by_key[x_start] = {"value": seed_vector, "evaluation_algorithm": "seed"}
     match_relative_difference = None
-    for rstar, x_float in zip(rstar_grid[1:], x_grid[1:]):
+    for rstar, x_float in zip(rstar_grid, x_grid, strict=True):
         record = values_by_key[x_float]
         u_value = record["value"][0, 0]
         x_value = acb(repr(x_float))
         t_value = x_value - 1
         prefactor = (x_value**3) * (t_value ** (-iw_acb))
         u_physical = prefactor * u_value
-        radius = max(u_value.real.rad(), u_value.imag.rad())
-        magnitude = abs(u_value)
-        relative_radius = float(radius / magnitude)
-        max_relative_radius = max(max_relative_radius, relative_radius)
         if x_float == 4.0:
             match_relative_difference = float(
                 (abs(u_value - reference_u_at_match) / abs(reference_u_at_match)).mid()
@@ -693,7 +698,6 @@ def run_curve(
                 "re_u_physical": float(u_physical.real),
                 "im_u_physical": float(u_physical.imag),
                 "abs_u_physical": float(abs(u_physical)),
-                "relative_radius": relative_radius,
                 "evaluation_algorithm": record["evaluation_algorithm"],
             }
         )
@@ -705,6 +709,11 @@ def run_curve(
     bucket_sizes = [bucket["point_count"] for bucket in dense_buckets]
     fast_buckets = sum(1 for bucket in dense_buckets if bucket["algorithm"] == "fast")
     curve_checks = {
+        "seed_transport": bool(seed_transport["target_relative_error_met"]),
+        "complete_grid": (len(samples) == len(x_grid)
+                          and samples[0]["rstar"] == CURVE_RSTAR_MIN
+                          and samples[-1]["rstar"] == CURVE_RSTAR_MAX
+                          and sum(row["x"] == 4.0 for row in samples) == 1),
         "seed_independent_recurrence": bool(float(seed_error.mid()) < 1.0e-20),
         "x_match_path_consistency": bool(
             match_relative_difference is not None
@@ -733,11 +742,13 @@ def run_curve(
         "precision": {
             "target_relative_error": TARGET_RELATIVE_ERROR,
             "chain_relative_difference": curve["relative_difference_midpoint"],
+            "max_output_difference": curve["max_output_difference"],
+            "max_local_relative_radius": curve["max_local_relative_radius"],
             "seed_error_vs_independent_recurrence": seed_error.str(20),
             "x_match_relative_difference": match_relative_difference,
             "sample_value_note": (
-                "dense evaluation returns midpoint matrices; per-sample radii are "
-                "recorded in the samples file"
+                "The samples are rounded midpoint estimates. Local radii are recorded "
+                "before midpoint restarts, separately from order differences."
             ),
         },
         "timing_seconds": {
@@ -785,6 +796,10 @@ def main() -> None:
         if max(qnm_inf, qnm_hor) < 1.0e-10
         and min(control_inf, control_hor) > 1.0e-8
         and all(curve["checks"].values())
+        and all(run["transport_target_relative_error_met"] and run["reference_checks_passed"]
+                and all(run["infinity_asymptotic_diagnostics"][side]["formal_accuracy_checks_passed"]
+                        for side in ("incoming", "outgoing"))
+                for run in (qnm, control))
         else "failed"
     )
     summary = {
@@ -801,11 +816,11 @@ def main() -> None:
         "ell": ELL,
         "boundary_test": "allowed literal singular endpoint branch transports into the allowed subspace at the other endpoint",
         "integration": {
-            "backend": "FlintNDE exact local structure plus Acb Cauchy-DFT Taylor transport",
+            "backend": "Exact local structure and Taylor recurrences for rational matrices",
             "primary_order": PRIMARY_ORDER,
             "reference_order": REFERENCE_ORDER,
-            "primary_samples": PRIMARY_SAMPLES,
-            "reference_samples": REFERENCE_SAMPLES,
+            "requested_primary_samples": PRIMARY_SAMPLES,
+            "requested_reference_samples": REFERENCE_SAMPLES,
             "target_relative_error": TARGET_RELATIVE_ERROR,
             "formal_minimum_order_factor": FORMAL_MINIMUM_ORDER_FACTOR,
             "cauchy_radius_fraction": CAUCHY_RADIUS_FRACTION,

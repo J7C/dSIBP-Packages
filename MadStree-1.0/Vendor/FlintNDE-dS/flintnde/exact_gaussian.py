@@ -357,6 +357,12 @@ class GaussianPolynomial:
         )
 
     def gcd(self, other: GaussianPolynomial) -> GaussianPolynomial:
+        # 公因子的范数必同时整除两边范数；反向不成立，不能据此约掉共轭因子。
+        if min(self.degree, other.degree) >= 2:
+            left_norm = self.real**2 + self.imag**2
+            right_norm = other.real**2 + other.imag**2
+            if left_norm.gcd(right_norm).degree() == 0:
+                return GaussianPolynomial.from_coefficients([1])
         left, right = self, other
         while not right.is_zero:
             _quotient, remainder = divmod(left, right)

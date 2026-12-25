@@ -27,6 +27,7 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass
+from functools import cached_property
 import warnings
 from typing import Any
 
@@ -281,32 +282,37 @@ class SingularityJumpBasis:
                 )
             corridor = distance if corridor is None else min(corridor, distance)
         self.corridor_radius = corridor
-        self.regular_coefficients = system._shifted_polynomial_coefficients(
-            self.pole, order
+        polynomial = system._shifted_polynomial_coefficients(
+            self.pole, min(order, system.polynomial_degree + 1)
         )
-        for degree, polynomial_coefficient in enumerate(self.regular_coefficients):
-            coefficient = acb_mat(polynomial_coefficient)
-            for residue, other_pole in other_terms:
-                offset = other_pole - self.pole
-                power = acb(1) / offset
-                for _repeat in range(degree):
-                    power /= offset
-                coefficient -= residue * power
-            self.regular_coefficients[degree] = coefficient
-
+        offsets = [other_pole - self.pole for _, other_pole in other_terms]
+        self._regular_data = ctx.prec, polynomial, [(r, d) for (r, _), d in zip(other_terms, offsets)]
+        use_states = 2 * len(other_terms) < order
+        if use_states:
+            zero = acb_mat(dimension, dimension)
+            active = [(k, value) for k, value in enumerate(polynomial) if not (value == zero)]
+        else:
+            regular = self.regular_coefficients
         self.series: list[list[acb_mat]] = []
         for column in range(dimension):
             seed = acb_mat(dimension, 1)
             for row in range(dimension):
                 seed[row, 0] = eigenvector_matrix[row, column]
             coefficients = [seed]
+            states = [acb_mat(dimension, 1) for _ in offsets] if use_states else []
             for degree in range(1, order + 1):
                 right_hand = acb_mat(dimension, 1)
-                for regular_degree in range(degree):
-                    right_hand += (
-                        self.regular_coefficients[regular_degree]
-                        * coefficients[degree - 1 - regular_degree]
-                    )
+                if use_states:
+                    for k, matrix in active:
+                        if k >= degree:
+                            break
+                        right_hand += matrix * coefficients[degree - 1 - k]
+                    for j, (residue, _) in enumerate(other_terms):
+                        states[j] = (states[j] - coefficients[-1]) / offsets[j]
+                        right_hand += residue * states[j]
+                else:
+                    for k in range(degree):
+                        right_hand += regular[k] * coefficients[degree - 1 - k]
                 operator = acb_mat(dimension, dimension)
                 for row in range(dimension):
                     operator[row, row] = acb(degree) + self.exponents[column]
@@ -327,6 +333,20 @@ class SingularityJumpBasis:
                     )
                 coefficients.append(candidate)
             self.series.append(coefficients)
+
+    @cached_property
+    def regular_coefficients(self) -> list[acb_mat]:
+        """仅全卷积或显式读表时，按建基精度展开解析部分。"""
+        precision, polynomial, terms = self._regular_data
+        with ctx.workprec(precision):
+            dimension = self.system.dimension
+            result = polynomial + [acb_mat(dimension, dimension) for _ in range(self.order - len(polynomial))]
+            for residue, offset in terms:
+                power = acb(1) / offset
+                for degree in range(self.order):
+                    result[degree] -= residue * power
+                    power /= offset
+        return result
 
     def _column_value(self, column: int, local: acb) -> tuple[acb_mat, acb_mat]:
         """返回一列基本解在局部点的值与其导数，供残差诊断使用。"""
@@ -1470,6 +1490,7 @@ def transport_planned_path(
     radius_fraction: float = 0.60,
     target_relative_error: Any | None = None,
     collect_patches: bool = False,
+    _first_step: dict | None = None,
 ) -> tuple[list[acb_mat], list[dict[str, Any]], float, dict[str, Any]]:
     """执行规划路径：奇点折跃段走局部基，普通段走递推，步内求值点做 Horner 代入。
 
@@ -1491,6 +1512,9 @@ def transport_planned_path(
     patches: list[dict[str, Any]] | None = [] if collect_patches else None
     sample_results: list[dict[str, Any]] = []
     singular_target_results: list[dict[str, Any]] = []
+    samples_by_segment = {}
+    for assignment in plan.sample_assignments:
+        samples_by_segment.setdefault(assignment["segment_index"], []).append(assignment)
     vector = acb_mat(initial_vector)
     for index, (start, target) in enumerate(zip(nodes[:-1], nodes[1:]), start=1):
         jump = plan.singularity_jump_segments.get(index - 1)
@@ -1669,16 +1693,19 @@ def transport_planned_path(
                 # 与既有 bridge 一致：奇点折跃段无 Taylor 补丁，前缀求值直接复用参考链值
                 patches.append({"segment_index": index, "method": "singular_bridge"})
             continue
+        segment_assignments = samples_by_segment.get(index - 1, [])
         vector, segment_report, solution_coefficients = _transport_ordinary_segment(
             system,
             vector,
             start,
             target,
             index,
+            endpoint_only=patches is None and not segment_assignments,
             order=order,
             radius_fraction=radius_fraction,
             sample_count=sample_count,
             method_label="ordinary_taylor",
+            first_step=_first_step if index == 1 else None,
         )
         snapshots.append(acb_mat(vector))
         reports.append(segment_report)
@@ -1693,15 +1720,12 @@ def transport_planned_path(
                     "solution_coefficients": solution_coefficients,
                 }
             )
-        segment_assignments = [
-            assignment
-            for assignment in plan.sample_assignments
-            if assignment["segment_index"] == index - 1
-        ]
-        dense_values, dense_algorithm = evaluate_vector_series_many(
-            solution_coefficients,
-            [assignment["local"] for assignment in segment_assignments],
-        )
+        dense_values, dense_algorithm = ([], "none")
+        if segment_assignments:
+            dense_values, dense_algorithm = evaluate_vector_series_many(
+                solution_coefficients,
+                [assignment["local"] for assignment in segment_assignments],
+            )
         segment_report["dense_evaluation"] = {
             "algorithm": dense_algorithm,
             "point_count": len(segment_assignments),
@@ -1836,6 +1860,9 @@ def transport_planned_path_refined(
             "singular_target_results": extra["singular_target_results"],
         }
     else:
+        same_start = reference_initial_vector is None or initial_vector == reference_initial_vector
+        # 只有普通段的有限历史内核消费该前缀；采样矩阵仍按各链阶数独立计算。
+        first_step = {"order": reference_order} if same_start else None
         primary = transport_planned_path(
             system,
             initial_vector,
@@ -1844,6 +1871,7 @@ def transport_planned_path_refined(
             sample_count=primary_sample_count,
             radius_fraction=radius_fraction,
             target_relative_error=accuracy_target,
+            _first_step=first_step,
         )
         reference = transport_planned_path(
             system,
@@ -1853,6 +1881,7 @@ def transport_planned_path_refined(
             sample_count=reference_sample_count,
             radius_fraction=radius_fraction,
             target_relative_error=accuracy_target,
+            _first_step=first_step,
         )
         difference = relative_difference_inf(primary[0][-1], reference[0][-1])
         primary_singular = primary[3]["singular_target_results"]

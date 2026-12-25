@@ -159,8 +159,35 @@ struct LetterPart {
     LetterPart& operator=(const LetterPart&) = delete;
 };
 
-// 双态解析：有理串走 fmpq（exact=true，与精确 lane 语义逐位一致），十进制串
-//（可带 `prec 后缀与 *^ 记数）按当前工作精度取球（exact=false）。失败抛异常。
+// Parse finite decimal letter coefficients as exact base-ten fractions.
+// Normalize the supplied decimal digits, including Wolfram precision suffixes.
+// An explicit interval stays in the ball lane.
+inline bool decimal_fraction(const std::string& token, fmpq_t value) {
+    const auto e = token.find_first_of("eE");
+    std::string digits = token.substr(0, e);
+    long exponent = 0;
+    if (e != std::string::npos) {
+        auto power = token.substr(e+1);
+        size_t used = 0;
+        try { exponent = std::stol(power, &used); }
+        catch (const std::exception&) { return false; }
+        if (used != power.size() || exponent < -100000 || exponent > 100000) return false;
+    }
+    const bool negative = !digits.empty() && digits[0] == '-';
+    if (negative || (!digits.empty() && digits[0] == '+')) digits.erase(0, 1);
+    const auto dot = digits.find('.');
+    if (dot != std::string::npos) {
+        exponent -= static_cast<long>(digits.size() - dot - 1);
+        digits.erase(dot, 1);
+    }
+    if (digits.empty() || digits.find_first_not_of("0123456789") != std::string::npos)
+        return false;
+    if (negative) digits.insert(0, "-");
+    if (exponent >= 0) digits.append(exponent, '0');
+    else digits += "/1" + std::string(-exponent, '0');
+    return fmpq_set_str(value, digits.c_str(), 10) == 0;
+}
+
 inline void parse_letter_part(const std::string& text, LetterPart& out) {
     const std::string cleaned = clean_wolfram_number_text(text);
     if (cleaned == "0") {
@@ -169,7 +196,11 @@ inline void parse_letter_part(const std::string& text, LetterPart& out) {
         out.exact = true;
         return;
     }
-    if (fmpq_set_str(out.rational, cleaned.c_str(), 10) == 0) {
+    if (fmpq_set_str(out.rational, cleaned.c_str(), 10) == 0 ||
+         decimal_fraction(cleaned, out.rational)) {
+        if (fmpz_is_zero(fmpq_denref(out.rational)))
+            throw std::runtime_error("zero letter denominator");
+        fmpq_canonicalise(out.rational);
         out.exact = true;
         arb_set_fmpq(out.ball, out.rational, prec());
         return;

@@ -225,6 +225,13 @@ class GaussianPolynomial:
     def records(self) -> tuple[str, ...]:
         return tuple(str(value) for value in self.coefficients())
 
+    def _group_key(self, cache):
+        # 同一批输入共用分母时只取一次系数；保留对象引用，避免临时分母的 id 被复用。
+        ref = id(self)
+        if ref not in cache:
+            cache[ref] = self, self.records()
+        return cache[ref][1]
+
     def monic(self) -> GaussianPolynomial:
         if self.is_zero:
             return self
@@ -322,6 +329,29 @@ class GaussianPolynomial:
         if self.degree <= 0:
             return []
         polynomial = self.monic()
+        # D=H T，H 是实虚公共因子；若 T 的范数平方自由且与 H 互素，重根只来自 H。
+        if polynomial.degree >= 3:
+            common = polynomial.real.gcd(polynomial.imag)
+            rest = GaussianPolynomial(polynomial.real // common, polynomial.imag // common)
+            norm = rest.real**2 + rest.imag**2
+            if norm.gcd(norm.derivative()).degree() == 0 and common.gcd(norm).degree() == 0:
+                repeated_real = common.gcd(common.derivative())
+                distinct = common // repeated_real
+                blocks = []
+                power = 1
+                while distinct.degree() > 0 or power == 1:
+                    overlap = distinct.gcd(repeated_real)
+                    block = GaussianPolynomial.from_real_poly(distinct // overlap)
+                    if power == 1:
+                        block *= rest
+                    if not block.is_one:
+                        blocks.append((block, power))
+                    distinct = overlap
+                    repeated_real //= overlap
+                    power += 1
+                if math.prod((f for f, m in blocks for _ in range(m)), start=GaussianPolynomial.from_coefficients([1])) != polynomial:
+                    raise ArithmeticError('square-free reconstruction failed')
+                return blocks
         repeated = polynomial.gcd(polynomial.derivative())
         squarefree, remainder = divmod(polynomial, repeated)
         if not remainder.is_zero:
@@ -352,6 +382,9 @@ class GaussianPolynomial:
             remaining = squarefree
             norm = squarefree.real * squarefree.real + squarefree.imag * squarefree.imag
             _content, rational_factors = norm.factor()
+            # Q(i) 中元素的最小多项式次数至多为二，不必再做逐因子的高斯 gcd。
+            if any(f.degree() > 2 for f, _ in rational_factors):
+                raise ValueError("polynomial has non-Gaussian-rational roots")
             for rational_factor, _exponent in rational_factors:
                 lifted = GaussianPolynomial.from_real_poly(rational_factor)
                 factor = remaining.gcd(lifted)
@@ -366,7 +399,7 @@ class GaussianPolynomial:
                 raise ValueError("indicial polynomial does not split over Q(i)")
         if sum(multiplicity for _root, multiplicity in roots) != self.degree:
             raise ValueError("indicial polynomial does not split completely over Q(i)")
-        return sorted(roots, key=lambda item: (float(item[0].real), float(item[0].imag)))
+        return sorted(roots, key=lambda item: (item[0].real, item[0].imag))
 
     def _linear_roots(self) -> list[GaussianRational]:
         if self.degree == 1:

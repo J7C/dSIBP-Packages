@@ -107,16 +107,43 @@ class AnalyticMatrixSystem:
             samples = [self._sparse_samples(point) for point in sample_points]
         else:
             samples = [self.evaluate(point) for point in sample_points]
-        coefficients: list[acb_mat] = []
-        denominator = acb(count)
+        # 正向 DFT 的负指数与采样圆正向参数配对，保留 Acb 半径。
+        coefficients = [acb_mat(self.dimension, self.dimension) for _ in range(order)]
+        positions = (dict.fromkeys(self.sparsity_mask) if self.sparsity_mask is not None
+                     else ((i, j) for i in range(self.dimension) for j in range(self.dimension)))
+        for position in positions:
+            spectrum = acb.dft(sample[position] for sample in samples)
+            for coefficient, value in zip(coefficients, spectrum):
+                coefficient[position] = value
         radius_power = acb(1)
         for degree in range(order):
-            total = acb_mat(self.dimension, self.dimension)
-            for root, sample in zip(roots, samples):
-                total += sample * (root ** (-degree))
-            coefficients.append(total / denominator / radius_power)
+            coefficients[degree] = coefficients[degree] / count / radius_power
             radius_power *= radius
         return coefficients
+
+
+def _pole_solution(initial_vector, order, offsets, residues, polynomial):
+    """偏移取极点减中心；同一极点的多项留数也可分别贡献。"""
+    dimension = initial_vector.nrows()
+    solution = [acb_mat(initial_vector)]
+    states = [
+        acb_mat(dimension, initial_vector.ncols()) for _ in offsets
+    ]
+    # 只有严格零矩阵可删；球包含零不等价于恒零。
+    zero = acb_mat(dimension, dimension)
+    active = [(k, p) for k, p in enumerate(polynomial) if not (p == zero)]
+    for degree in range(order):
+        current = solution[degree]
+        total = acb_mat(dimension, initial_vector.ncols())
+        for power, matrix in active:
+            if power > degree:
+                break
+            total += matrix * solution[degree - power]
+        for index, offset in enumerate(offsets):
+            states[index] = (states[index] - current) / offset
+            total += residues[index] * states[index]
+        solution.append(total / acb(degree + 1))
+    return solution
 
 
 @dataclass(frozen=True)
@@ -180,6 +207,8 @@ class PartialFractionSystem:
     ) -> list[acb_mat]:
         """用二项式公式生成 ``P(center+s)`` 的前 ``order`` 个系数。"""
 
+        if order == 1 and not self.polynomial_coefficients:
+            return [acb_mat(self.constant)]
         coefficients = (self.constant, *self.polynomial_coefficients)
         shifted = [acb_mat(self.dimension, self.dimension) for _ in range(order)]
         for source_degree, matrix in enumerate(coefficients):
@@ -237,24 +266,7 @@ class PartialFractionSystem:
         )
         if isinstance(self.residues, BlockResidues):
             return self.residues.solution_coefficients(initial_vector, order, offsets, polynomial)
-        solution = [acb_mat(initial_vector)]
-        states = [
-            acb_mat(self.dimension, initial_vector.ncols()) for _ in self.poles
-        ]
-        for degree in range(order):
-            current = solution[degree]
-            total = acb_mat(self.dimension, initial_vector.ncols())
-            for polynomial_degree in range(
-                min(degree, len(polynomial) - 1) + 1
-            ):
-                total += polynomial[polynomial_degree] * solution[
-                    degree - polynomial_degree
-                ]
-            for index, offset in enumerate(offsets):
-                states[index] = (states[index] - current) / offset
-                total += self.residues[index] * states[index]
-            solution.append(total / acb(degree + 1))
-        return solution
+        return _pole_solution(initial_vector, order, offsets, self.residues, polynomial)
 
     def taylor_matrix_coefficients(
         self,

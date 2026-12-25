@@ -15,9 +15,38 @@ def shift_polynomial(coefficients, center):
                  for j in range(len(coefficients)))
 
 
+def _row_projection(residue):
+    """按 Q(i) 整行分组，返回代表行 V 与带符号行号 U；零行不占辅助态。"""
+    indices, basis, lift = {}, [], []
+    for re, im in zip(residue.real.table(), residue.imag.table()):
+        row = tuple((j, x, y) for j, (x, y) in enumerate(zip(re, im)) if x or y)
+        if not row:
+            lift.append(0)
+            continue
+        if row not in indices:
+            basis.append([acb(x, y) for x, y in zip(re, im)])
+            indices[row] = len(basis)
+            indices[tuple((j, -x, -y) for j, x, y in row)] = -len(basis)
+        lift.append(indices[row])
+    # 只有明显缩窄才抵得过逐项还原；不按数值阈值裁秩或找线性组合。
+    if not basis or 2 * len(basis) > residue.nrows:
+        return residue.to_acb(), None
+    return acb_mat(basis), tuple(lift)
+
+
+def _lift_rows(matrix, lift):
+    """每个输出只复制一个带符号的完整球；不用额外矩阵点积，避免半径再舍入。"""
+    rows = [[acb(0)] * matrix.ncols()] + matrix.table()
+    if min(lift) < 0:
+        rows.extend(reversed((-matrix).table()))
+    return acb_mat([rows[i] for i in lift])
+
+
 class LetterHistory:
     """逐阶保存至多 deg(p) 组 log 系数，辅助态不增加积分常数。"""
-    def __init__(self, terms, dimension, columns, exact=False):
+    def __init__(self, terms, dimension, columns, exact=False, lifts=()):
+        self.lifts = lifts
+        self.columns = columns
         self.terms = terms
         self.zero = (lambda: GaussianMatrix.zero(dimension, columns)) if exact else (lambda: acb_mat(dimension, columns))
         self.history = [deque(maxlen=len(p)-1) for p, _ in terms]
@@ -28,8 +57,14 @@ class LetterHistory:
         for (p, residue), history in zip(self.terms, self.history):
             current = []
             for ell in range(self.log_count):
-                value = residue * coefficients[ell] if ell < len(coefficients) else self.zero()
+                # 在 V 的行空间内推进；缺失的 log 项也必须按该字母自身的宽度补零。
+                if ell < len(coefficients):
+                    value = residue * coefficients[ell]
+                else:
+                    value = acb_mat(residue.nrows(), self.columns) if self.lifts else self.zero()
                 for j in range(1, len(history)+1):
+                    if self.lifts and p[j].is_zero():
+                        continue
                     if ell < len(history[-j]):
                         value -= history[-j][ell] * p[j]
                 current.append(value / p[0])
@@ -37,10 +72,15 @@ class LetterHistory:
 
     def right(self):
         result = [self.zero() for _ in range(self.log_count)]
-        for (p, _), history in zip(self.terms, self.history):
+        for index, ((p, _), history) in enumerate(zip(self.terms, self.history)):
+            lift = self.lifts[index] if self.lifts else None
             for j in range(1, len(history)+1):
+                if self.lifts and p[j].is_zero():
+                    continue
                 for ell, value in enumerate(history[-j]):
-                    result[ell] += value * (j * p[j])
+                    # 按原字母、幂次顺序逐项回填，不改变重叠行的加法次序。
+                    term = value * (j * p[j])
+                    result[ell] += _lift_rows(term, lift) if lift else term
         return result
 
 
@@ -133,6 +173,14 @@ def recurrence_history(system, columns, exact=False):
     terms = getattr(system, 'polynomial_letters', ())
     if not terms:
         return None
-    if not exact:
-        terms = tuple((tuple(v.to_acb() for v in p), r.to_acb()) for p, r in terms)
-    return LetterHistory(terms, system.dimension, columns, exact)
+    if exact:
+        return LetterHistory(terms, system.dimension, columns, exact=True)
+
+    # 先比较精确行，再转 Acb；部分字母不压缩时也要保留其映射位置。
+    compress = system.dimension >= 8 and columns > 1
+    numeric, lifts = [], []
+    for polynomial, residue in terms:
+        matrix, lift = _row_projection(residue) if compress else (residue.to_acb(), None)
+        numeric.append((tuple(v.to_acb() for v in polynomial), matrix))
+        lifts.append(lift)
+    return LetterHistory(tuple(numeric), system.dimension, columns, lifts=tuple(lifts) if any(lifts) else ())

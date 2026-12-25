@@ -8,6 +8,8 @@ Cauchy--DFT；奇点依次尝试 exact power-log、Fuchsian reduction 和认证�
 
 from __future__ import annotations
 
+import hashlib
+import json
 import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -175,7 +177,7 @@ def _nearest_distance(point: acb, records: list[SingularityRecord]) -> arb | Non
     distances = [abs(point - record.location) for record in records if record.location is not None]
     if not distances:
         return None
-    return min(distances, key=lambda value: float(value.mid()))
+    return min(distances, key=lambda value: value.lower())
 
 
 def classify_point(
@@ -397,6 +399,16 @@ class PathPlan:
         }
 
 
+def _system_digest(system: RationalMatrixSystem, inverted: bool) -> str:
+    """Identify the reduced matrix in the original variable, before inversion."""
+    entries = [
+        [[part.records() for part in entry.exact_polynomials()] for entry in row]
+        for row in system.entries
+    ]
+    data = json.dumps([system.variable_name, inverted, entries], separators=(",", ":"))
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()
+
+
 class AdaptivePath(list[acb]):
     """可直接输运且携带奇点跨越、半径和逐步比值的路径变量。
 
@@ -408,6 +420,7 @@ class AdaptivePath(list[acb]):
         self,
         points: list[acb],
         *,
+        source_system: RationalMatrixSystem,
         working_system: RationalMatrixSystem,
         transitions: list[dict[str, Any]],
         step_reports: list[dict[str, Any]],
@@ -427,6 +440,8 @@ class AdaptivePath(list[acb]):
         super().__init__(acb(point) for point in points)
         if len(transitions) != max(0, len(points) - 1):
             raise ValueError("adaptive path transition count does not match point count")
+        self._source_system = source_system
+        self._system_digest = _system_digest(source_system, infinity_transformation)
         self._working_system = working_system
         self._transitions = tuple(transitions)
         self.step_reports = tuple(step_reports)
@@ -447,6 +462,17 @@ class AdaptivePath(list[acb]):
         ]
         self.max_step_over_convergence_radius = max(finite_ratios, default=None)
 
+
+    def validate_system(self, system: RationalMatrixSystem) -> None:
+        if not isinstance(system, RationalMatrixSystem) and not self.infinity_transformation:
+            # The public ordinary-point view delegates to the original exact matrix.
+            function = getattr(system, "matrix_function", None)
+            if getattr(function, "__func__", None) is RationalMatrixSystem.evaluate:
+                system = function.__self__
+        if (not isinstance(system, RationalMatrixSystem)
+                or self.working_variable != self._working_system.variable_name
+                or _system_digest(system, self.infinity_transformation) != self._system_digest):
+            raise ValueError("adaptive path belongs to a different system or variable; replan")
 
     def to_json(self, digits: int | None = None) -> dict[str, Any]:
         """序列化可执行通用路径，供另一进程恢复后直接输运。"""
@@ -555,6 +581,7 @@ def adaptive_path_to_json(path: AdaptivePath, *, digits: int | None = None) -> d
     输运，不重新选择路径。缺省保留位数跟随当前工作精度。
     """
 
+    path.validate_system(path._source_system)
     if digits is None:
         digits = retained_serialization_digits()
     if digits < 20:
@@ -581,7 +608,8 @@ def adaptive_path_to_json(path: AdaptivePath, *, digits: int | None = None) -> d
                 f"'ordinary_taylor' and 'regular_singular_bridge')"
             )
     return {
-        "schema": "flintnde_adaptive_path_serialized_v1",
+        "schema": "flintnde_adaptive_path_serialized_v2",
+        "system_digest": path._system_digest,
         "planning_precision_digits": digits,
         "points": [_adaptive_acb_record(point, digits) for point in path],
         "transitions": transitions,
@@ -618,6 +646,7 @@ def adaptive_path_from_json(
         record,
         {
             "schema",
+            "system_digest",
             "planning_precision_digits",
             "points",
             "transitions",
@@ -635,7 +664,7 @@ def adaptive_path_from_json(
         },
         "adaptive path",
     )
-    if record["schema"] != "flintnde_adaptive_path_serialized_v1":
+    if record["schema"] != "flintnde_adaptive_path_serialized_v2":
         raise ValueError("unsupported adaptive-path schema")
     planning_digits = record["planning_precision_digits"]
     if isinstance(planning_digits, bool) or not isinstance(planning_digits, int):
@@ -645,7 +674,11 @@ def adaptive_path_from_json(
     inverted = record["infinity_transformation"]
     if not isinstance(inverted, bool):
         raise ValueError("adaptive-path infinity_transformation must be Boolean")
+    if record["system_digest"] != _system_digest(system, inverted):
+        raise ValueError("adaptive path belongs to a different system or variable; replan")
     working = system.inverted("sinv") if inverted else system
+    if record["working_variable"] != working.variable_name:
+        raise ValueError("adaptive path working variable mismatch; replan")
     inventory = analyze_singularities(working)
     point_records = record["points"]
     if not isinstance(point_records, list):
@@ -721,6 +754,7 @@ def adaptive_path_from_json(
         raise ValueError("serialized adaptive path has an invalid singularity mode") from error
     return AdaptivePath(
         points,
+        source_system=system,
         working_system=working,
         transitions=transitions,
         step_reports=step_reports,
@@ -851,13 +885,13 @@ def _ordinary_match_point(
         distance = min(
             distance,
             preferred_distance,
-            key=lambda value: float(value.mid()),
+            key=lambda value: value.lower(),
         )
     if classification.convergence_radius is not None:
         distance = min(
             distance,
             classification.convergence_radius * arb(str(max_step_over_radius)),
-            key=lambda value: float(value.mid()),
+            key=lambda value: value.lower(),
         )
     return point + direction * distance
 
@@ -1465,6 +1499,7 @@ def build_adaptive_path(
         output_layout.write_json("transport", f"{resolved_name}_path.json", manifest)
     return AdaptivePath(
         generated,
+        source_system=system,
         working_system=working,
         transitions=transitions,
         step_reports=segment_records,
@@ -1709,7 +1744,7 @@ def build_adaptive_path_plan(
                 candidate = min(
                     candidate,
                     left_classification.convergence_radius * arb(str(max_step_over_radius)),
-                    key=lambda value: float(value.mid()),
+                    key=lambda value: value.lower(),
                 )
             left_work = left_point + unit * candidate
 
@@ -1720,7 +1755,7 @@ def build_adaptive_path_plan(
                 candidate = min(
                     candidate,
                     right_classification.convergence_radius * arb(str(max_step_over_radius)),
-                    key=lambda value: float(value.mid()),
+                    key=lambda value: value.lower(),
                 )
             right_work = right_point - unit * candidate
 
