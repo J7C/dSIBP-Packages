@@ -6,7 +6,11 @@ For `PartialFractionSystem`, use `patch = system.taylor_patch(center, y0)` and `
 
 有理矩阵的路径文件保存约分后的方程、变量和坐标变换的摘要。改变方程后须重新规划。旧文件若缺少摘要也须重新生成。
 
-双阶计算逐点比较用户要求的值，并在每一步取中点前检查局部相对半径。Python 的 `relative_difference_inf` 描述终点，`max_output_difference` 和 `worst_output` 给出所有输出中最大的差异及其位置，`max_local_relative_radius` 记录局部算术误差指标。`target_relative_error_met` 汇总这些数值检查。某些高阶项可能同时被两次截断遗漏，重要结果可再提高阶数或缩短步长复核。
+Python 在路径节点和段内采样点比较两个阶数的结果。`relative_difference_inf` 是终点差，`max_output_difference` 和 `worst_output` 给出最大差异和位置。普通段在取中点前检查两组结果的局部相对半径。最大值和位置见 `max_local_relative_radius` 和 `worst_radius_output`。
+
+指定精度目标后，若递推的末项为零或矩阵中有尚未计入的高次项，程序会再算若干阶，并在段终点和全部采样点比较。`extra_order_difference` 与 `worst_extra_order_output` 给出参考阶与加阶结果的最大差异和位置。例如，$y'=19x^{18}y$、$y(0)=1$ 的第 39 到 55 阶系数都为零，加阶后可以检出第 57 阶的贡献。`target_relative_error_met` 汇总这些数值检查。对敏感问题，可提高阶数或缩短步长复核。
+
+低秩投影的局部相对半径或加阶差异未达到目标时，程序从同一段初值出发，用原分母递推重算该段。段报告中的 `recurrence` 给出最终算法，`projection_fallback` 记录回退原因。
 
 Laurent 拟合在独立点上检验函数值，再去掉最后一个拟合点重新计算各目标系数。`coefficient_changes` 逐项记录两次拟合的差异。精度检查同时要求验证残差和按 $\max(1,|c|)$ 归一的系数变化达到目标。候选点不足时应检查 `precision_target_met`。
 
@@ -613,8 +617,8 @@ snapshots, segment_reports, elapsed = transport_path(
 )
 ```
 
-`transport_path_refined(..., target_relative_error="1e-15")` 还会把主链/参考链末点相对差与
-该阈值比较，返回 `target_relative_error_met`。未达到时只警告并保留结果；外层幂级数重构仍按
+`transport_path_refined(..., target_relative_error="1e-15")` 汇总各点的双阶差、局部半径和适用的加阶检查，
+返回 `target_relative_error_met`。未达到时只警告并保留结果；外层幂级数重构仍按
 自身的样本精度门禁拒绝不合格样本。
 
 `primary_order` 是生产阶数：用户可见末点、dense samples、保存点及正规化拟合输入均来自

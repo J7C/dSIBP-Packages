@@ -52,7 +52,8 @@ from .transport import (
     _embedded_prefix_sample_results,
     _embedded_prefix_snapshots,
     evaluate_vector_series,
-    evaluate_vector_series_many,
+    _sample_value,
+    _embedded_segments,
 )
 
 
@@ -1504,7 +1505,7 @@ def transport_planned_path(
 
     if not isinstance(initial_vector, acb_mat):
         raise TypeError("a planned path requires an acb_mat initial column vector")
-    _accuracy_target(target_relative_error)
+    accuracy_target = _accuracy_target(target_relative_error)
     nodes = plan.nodes
     if len(nodes) < 2:
         raise ValueError("a planned path needs at least two nodes")
@@ -1559,16 +1560,14 @@ def transport_planned_path(
                     (point_lift - local_point.arg()) / two_pi,
                     "incoming singularity-bucket branch lift",
                 )
-                dense_value = acb_midpoint_matrix(
-                    basis.lifted_evaluate(local_point, point_winding) * constants
-                )
+                dense_value = basis.lifted_evaluate(local_point, point_winding) * constants
                 sample_results.append(
                     {
                         "coordinate": assignment["point"].str(retained_serialization_digits()),
                         "segment_index": index,
                         "user_point_index": assignment["user_point_index"],
                         "source": assignment["source"],
-                        "value": acb_mat(dense_value),
+                        **_sample_value(dense_value),
                     }
                 )
             singular_assignments = [
@@ -1651,16 +1650,14 @@ def transport_planned_path(
                 for assignment in jump_assignments:
                     if not abs(assignment["point"] - route_point).contains(0):
                         continue
-                    dense_value = acb_midpoint_matrix(
-                        basis.lifted_evaluate(local_point, point_winding) * constants
-                    )
+                    dense_value = basis.lifted_evaluate(local_point, point_winding) * constants
                     sample_results.append(
                         {
                             "coordinate": assignment["point"].str(retained_serialization_digits()),
                             "segment_index": index,
                             "user_point_index": assignment["user_point_index"],
                             "source": assignment["source"],
-                            "value": acb_mat(dense_value),
+                            **_sample_value(dense_value),
                         }
                     )
                 route_start = acb(route_point)
@@ -1694,6 +1691,8 @@ def transport_planned_path(
                 # 与既有 bridge 一致：奇点折跃段无 Taylor 补丁，前缀求值直接复用参考链值
                 patches.append({"segment_index": index, "method": "singular_bridge"})
             continue
+        segment_assignments = samples_by_segment.get(index - 1, [])
+        dense_values = []
         vector, segment_report, solution_coefficients = _transport_ordinary_segment(
             system,
             vector,
@@ -1704,6 +1703,9 @@ def transport_planned_path(
             radius_fraction=radius_fraction,
             sample_count=sample_count,
             method_label="ordinary_taylor",
+            accuracy_target=accuracy_target,
+            sample_locals=[assignment["local"] for assignment in segment_assignments],
+            dense_output=dense_values,
             first_step=_first_step if index == 1 else None,
         )
         snapshots.append(acb_mat(vector))
@@ -1719,15 +1721,7 @@ def transport_planned_path(
                     "solution_coefficients": solution_coefficients,
                 }
             )
-        segment_assignments = samples_by_segment.get(index - 1, [])
-        dense_values, dense_algorithm = evaluate_vector_series_many(
-            solution_coefficients,
-            [assignment["local"] for assignment in segment_assignments],
-        )
-        segment_report["dense_evaluation"] = {
-            "algorithm": dense_algorithm,
-            "point_count": len(segment_assignments),
-        }
+        dense_algorithm = segment_report["dense_evaluation"]["algorithm"]
         for assignment, dense_value in zip(segment_assignments, dense_values):
             sample_results.append(
                 {
@@ -1736,7 +1730,7 @@ def transport_planned_path(
                     "user_point_index": assignment["user_point_index"],
                     "source": assignment["source"],
                     "evaluation_algorithm": dense_algorithm,
-                    "value": acb_mat(dense_value),
+                    **_sample_value(dense_value),
                 }
             )
     elapsed_total = time.perf_counter() - total_clock
@@ -1822,12 +1816,7 @@ def transport_planned_path_refined(
         primary_snapshots, truncations = _embedded_prefix_snapshots(
             snapshots, extra["patches"], primary_order
         )
-        primary_segments = [
-            {**report, "method": f"{report['method']}_embedded_prefix"}
-            if "method" in report
-            else report
-            for report in reports
-        ]
+        primary_segments = _embedded_segments(reports, extra["patches"])
         # 前缀链各段与参考链共用段初值，端点差只反映最后一段的截断；总误差
         # 以逐段截断差之和为上界（不计传播放大），认证量取两者更保守者
         accumulated_truncation = arb(0)

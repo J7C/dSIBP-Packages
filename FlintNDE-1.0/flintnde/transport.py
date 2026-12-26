@@ -123,7 +123,14 @@ def evaluate_vector_series(coefficients: list[acb_mat], delta: acb) -> acb_mat:
     return value
 
 
-def evaluate_vector_series_many(
+def evaluate_vector_series_many(coefficients: list[acb_mat], deltas: list[acb], *,
+                                fast_threshold: int = 8) -> tuple[list[acb_mat], str]:
+    """Evaluate a batch and return midpoints for the public dense-output API."""
+    values, algorithm = _evaluate_series_balls(coefficients, deltas, fast_threshold=fast_threshold)
+    return [acb_midpoint_matrix(value) for value in values], algorithm
+
+
+def _evaluate_series_balls(
     coefficients: list[acb_mat],
     deltas: list[acb],
     *,
@@ -161,7 +168,7 @@ def evaluate_vector_series_many(
                     row.append(row[-1] * delta)
                 powers.append(row)
             for row in (acb_mat(powers) * stacked).tolist():
-                values.append(acb_mat(dimension, column_count, [v.mid() for v in row]))
+                values.append(acb_mat(dimension, column_count, row))
         return values, "vandermonde"
     algorithm = "fast" if len(deltas) >= fast_threshold else "iter"
     values = [acb_mat(dimension, column_count) for _ in deltas]
@@ -173,7 +180,7 @@ def evaluate_vector_series_many(
             evaluated = polynomial.evaluate(deltas, algorithm=algorithm)
             for point_index, value in enumerate(evaluated):
                 values[point_index][row, column] = value
-    return [acb_midpoint_matrix(value) for value in values], algorithm
+    return values, algorithm
 
 
 def _assign_dense_sample_points(
@@ -619,16 +626,25 @@ def _singular_initialization_report(
 
 def _local_radius(value: acb_mat) -> arb:
     """Maximum row sum of radii, relative to the column/matrix norm."""
+    if value.ncols() > 1:
+        return _diagnostic_maximum((_local_radius(_matrix_column(value, j)), j)
+                                   for j in range(value.ncols()))[0]
     radius = arb(0)
     for i in range(value.nrows()):
         radius = radius.max(sum((value[i, j].rad() for j in range(value.ncols())), arb(0)))
     norm = matrix_norm_inf(value)
+    if not radius.is_finite() or not norm.is_finite():
+        return arb.pos_inf()
     if norm.contains(0):
         return arb(0) if radius.is_zero() else arb.pos_inf()
     return (radius / norm).upper()
 
 
 def _point_difference(low, high):
+    if high.ncols() > 1:
+        return _diagnostic_maximum(
+            (_point_difference(_matrix_column(low, j), _matrix_column(high, j)), j)
+            for j in range(high.ncols()))[0]
     if matrix_norm_inf(high).contains(0):
         return matrix_norm_inf(low - high)
     return relative_difference_inf(low, high)
@@ -641,6 +657,68 @@ def _formal_passed(reports):
             if record and record.get("formal_accuracy_checks_passed") is False:
                 return False
     return True
+
+
+def _sample_value(value):
+    """Record the uncertainty before returning the usual midpoint."""
+    return {"value": acb_midpoint_matrix(value),
+            "local_relative_radius": _local_radius(value).str(retained_serialization_digits())}
+
+
+def _diagnostic_maximum(entries):
+    maximum, where = arb(0), None
+    for value, point in entries:
+        value = arb(value)
+        if not value.is_finite():
+            return arb.pos_inf(), point
+        if value.upper() > maximum.upper():
+            where = point
+        maximum = maximum.max(value)
+    return maximum, where
+
+
+def _probe_order(system, coefficients):
+    """Look beyond gaps in the series, including a delayed first contribution."""
+    order = len(coefficients) - 1
+    if isinstance(system, PartialFractionSystem):
+        degree = system.polynomial_degree
+    elif isinstance(system, PoleHistorySystem):
+        degree = system.max_numerator_degree
+    elif isinstance(system, PolynomialLetterSystem):
+        degree = max((len(p) - 2 for p, _ in system.terms), default=0)
+    else:
+        return None
+    last = coefficients[-1]
+    zero_tail = any(all(last[i, j].is_zero() for i in range(last.nrows()))
+                    for j in range(last.ncols()))
+    if degree < order and not zero_tail:
+        return None
+    # For polynomial A of degree d, d+1 consecutive zero vectors end the recurrence.
+    if (isinstance(system, PartialFractionSystem) and not system.poles and degree < order
+            and all(x.is_zero() for c in coefficients[-degree-1:] for x in c.entries())):
+        return None
+    return max(order + min(512, max(order, 2)), degree + 1)
+
+
+def _probe_patch(system, initial, start, delta, index, coefficients, endpoint,
+                 locals_, samples, projected):
+    order = _probe_order(system, coefficients)
+    if order is None:
+        return {}
+    node = {"node": index}
+    if order - (len(coefficients) - 1) > 512:
+        return {"extra_order_difference": "+inf", "worst_extra_order_output": node,
+                "extra_order_skipped": "required extension exceeds 512 coefficients"}
+    options = {"use_projection": projected} if isinstance(system, PoleHistorySystem) else {}
+    extended = system.solution_taylor_coefficients(start, order, initial, **options)
+    differences = [(_point_difference(endpoint, evaluate_vector_series(extended, delta)), node)]
+    for point, low in zip(locals_, samples, strict=True):
+        high = evaluate_vector_series(extended, point)
+        differences.append((_point_difference(low, high),
+                            {"sample": (start + point).str(retained_serialization_digits())}))
+    worst, where = _diagnostic_maximum(differences)
+    return {"extra_order": order, "extra_order_difference": worst.str(retained_serialization_digits()),
+            "worst_extra_order_output": where}
 
 
 def _check_outputs(result, reference_samples, target):
@@ -665,13 +743,18 @@ def _check_outputs(result, reference_samples, target):
         low["order_difference"] = delta.str(retained_serialization_digits())
         include(delta, {"sample": low["coordinate"]})
     reports = result["primary_segments"] + result["reference_segments"]
-    radius = arb(0)
-    for segment in reports:
-        radius = radius.max(arb(segment.get("local_relative_radius", "0")))
+    radii = []
+    for chain, values in (("primary", samples), ("reference", reference_samples)):
+        for index, segment in enumerate(result[chain + "_segments"], 1):
+            radii.append((segment.get("local_relative_radius", "0"), {"chain": chain, "node": index}))
+        for value in values:
+            radii.append((value["local_relative_radius"], {"chain": chain, "sample": value["coordinate"]}))
+    radius, radius_location = _diagnostic_maximum(radii)
     formal_ok = _formal_passed(reports)
-    guard = arb(0)
-    for segment in result["reference_segments"]:
-        guard = guard.max(arb(segment.get("extra_order_difference", "0")))
+    guard, guard_location = _diagnostic_maximum(
+        (segment["extra_order_difference"], segment["worst_extra_order_output"])
+        for segment in result["reference_segments"] if "extra_order_difference" in segment
+    )
     endpoint = result["relative_difference_inf"]
     if endpoint is not None:
         worst = worst.max(endpoint)
@@ -681,6 +764,8 @@ def _check_outputs(result, reference_samples, target):
         max_output_difference=worst.str(retained_serialization_digits()),
         worst_output=location,
         max_local_relative_radius=radius.str(retained_serialization_digits()),
+        worst_radius_output=radius_location,
+        worst_extra_order_output=guard_location,
         extra_order_difference=guard.str(retained_serialization_digits()),
         formal_accuracy_checks_passed=formal_ok,
         working_precision_adequate=None if target is None else bool(radius < target),
@@ -688,6 +773,14 @@ def _check_outputs(result, reference_samples, target):
             endpoint is not None and formal_ok and worst < target and radius < target and guard < target
         ),
     )
+    if result["target_relative_error_met"] is False and "certification_mode" in result:
+        label = "embedded truncation" if result["certification_mode"] == "embedded" else "refinement"
+        warnings.warn(
+            f"NDE {label} accuracy warning; result retained: target {target.str(10)}, "
+            f"order difference {worst.str(10)}, local radius {radius.str(10)}, "
+            f"extra order difference {guard.str(10)}, formal checks {formal_ok}",
+            UserWarning, stacklevel=3,
+        )
     return result
 
 
@@ -703,6 +796,9 @@ def _transport_ordinary_segment(
     sample_count: int | None,
     method_label: str,
     first_step: dict | None = None,
+    accuracy_target: arb | None = None,
+    sample_locals: Sequence[acb] = (),
+    dense_output: list[acb_mat] | None = None,
     extra_report: dict[str, Any] | None = None,
 ) -> tuple[acb_mat, dict[str, Any], list[acb_mat]]:
     """执行一个普通点 Taylor 段并返回推进后的矢量、段报告与解系数。
@@ -728,18 +824,9 @@ def _transport_ordinary_segment(
             f"{analytic_system.name}: segment {index} leaves its Cauchy disk; refine the path"
         )
     segment_clock = time.perf_counter()
-    if isinstance(analytic_system, (PartialFractionSystem, PoleHistorySystem, PolynomialLetterSystem)):
-        if first_step is None:
-            solution_coefficients = analytic_system.solution_taylor_coefficients(
-                start, order, vector_or_vectors
-            )
-        else:
-            # 同一请求的首段初值相同，后续段不能再共享解。
-            if "coefficients" not in first_step:
-                first_step["coefficients"] = analytic_system.solution_taylor_coefficients(
-                    start, first_step["order"], vector_or_vectors
-                )
-            solution_coefficients = first_step["coefficients"][:order + 1]
+    recurrence = isinstance(analytic_system, (PartialFractionSystem, PoleHistorySystem, PolynomialLetterSystem))
+    diagnostics = {} if first_step is None else first_step.setdefault("diagnostics", {})
+    if recurrence:
         suffix = "pole_recurrence"
         if isinstance(analytic_system, PoleHistorySystem):
             suffix = "factor_history_recurrence"
@@ -747,20 +834,51 @@ def _transport_ordinary_segment(
             suffix = analytic_system.recurrence_method
         method = f"{method_label}_{suffix}"
         reported_sample_count = None
+        # Only the first segment with identical initial data may reuse coefficients.
+        cache = first_step if first_step is not None else {"order": order}
+        if "coefficients" not in cache:
+            options = {"diagnostics": diagnostics} if isinstance(analytic_system, PoleHistorySystem) else {}
+            cache["coefficients"] = analytic_system.solution_taylor_coefficients(
+                start, cache["order"], vector_or_vectors, **options
+            )
+        solution_coefficients = cache["coefficients"][:order + 1]
     else:
         matrix_coefficients = analytic_system.taylor_matrix_coefficients(
-            start,
-            order,
-            radius=radius,
-            sample_count=sample_count,
+            start, order, radius=radius, sample_count=sample_count,
         )
-        solution_coefficients = vector_taylor_coefficients(
-            matrix_coefficients, vector_or_vectors
-        )
+        solution_coefficients = vector_taylor_coefficients(matrix_coefficients, vector_or_vectors)
         method = method_label
         reported_sample_count = sample_count or max(32, 2 * order)
-    evaluated = evaluate_vector_series(solution_coefficients, delta)
-    radius_before_restart = _local_radius(evaluated)
+
+    while True:
+        evaluated = evaluate_vector_series(solution_coefficients, delta)
+        radius_before_restart = _local_radius(evaluated)
+        samples, algorithm = _evaluate_series_balls(solution_coefficients, sample_locals)
+        projected = diagnostics.get("recurrence") == "projected"
+        reason = None
+        if projected:
+            limit = accuracy_target if accuracy_target is not None else arb("1e-12")
+            if not radius_before_restart < limit:
+                reason = "endpoint radius"
+            elif any(not _local_radius(value) < limit for value in samples):
+                reason = "sample radius"
+        probe = {}
+        if reason is None and recurrence and accuracy_target is not None:
+            probe = _probe_patch(analytic_system, vector_or_vectors, start, delta, index,
+                                 solution_coefficients, evaluated, sample_locals, samples, projected)
+            if projected and not arb(probe.get("extra_order_difference", 0)) < accuracy_target:
+                reason = "extra order comparison"
+        if reason is None:
+            break
+        # Retry once from the original initial data. Never reuse the rejected prefix.
+        diagnostics["projection_fallback"] = reason
+        cache["coefficients"] = analytic_system.solution_taylor_coefficients(
+            start, cache["order"], vector_or_vectors, use_projection=False, diagnostics=diagnostics
+        )
+        solution_coefficients = cache["coefficients"][:order + 1]
+
+    if dense_output is not None:
+        dense_output.extend(samples)
     result = acb_midpoint_matrix(evaluated)
     elapsed = time.perf_counter() - segment_clock
     report: dict[str, Any] = {
@@ -779,21 +897,10 @@ def _transport_ordinary_segment(
         "local_relative_radius": radius_before_restart.str(retained_serialization_digits()),
         "elapsed_seconds": elapsed,
     }
-    if isinstance(analytic_system, PartialFractionSystem):
-        # A degree-d matrix may first enter the solution at degree d+1.
-        # Also probe the next two powers if the last term vanishes by parity.
-        degree = analytic_system.polynomial_degree
-        if degree >= order or (order > 1 and all(x.is_zero() for x in solution_coefficients[-1].entries())
-                               and any(not x.is_zero() for x in solution_coefficients[-2].entries())):
-            check_order = max(order + 2, degree + 1)
-            if check_order - order > 512:
-                report["extra_order_difference"] = "+inf"
-            else:
-                extended = analytic_system.solution_taylor_coefficients(start, check_order, vector_or_vectors)
-                probe = evaluate_vector_series(extended, delta)
-                report["extra_order_difference"] = _point_difference(evaluated, probe).str(
-                    retained_serialization_digits())
-                report["extra_order"] = check_order
+    report.update(diagnostics)
+    report.update(probe)
+    if dense_output is not None:
+        report["dense_evaluation"] = {"algorithm": algorithm, "point_count": len(samples)}
     if extra_report:
         report.update(extra_report)
     return result, report, solution_coefficients
@@ -992,6 +1099,12 @@ def transport_path(
                 patches.append({"segment_index": index, "method": "singular_bridge"})
             continue
 
+        segment_dense = [
+            (dense_index, local)
+            for dense_index, (segment_index, local) in enumerate(dense_assignments)
+            if segment_index == index - 1 and local is not None
+        ]
+        dense_values = []
         vector, segment_report, solution_coefficients = _transport_ordinary_segment(
             analytic_system,
             vector,
@@ -1002,6 +1115,9 @@ def transport_path(
             radius_fraction=radius_fraction,
             sample_count=sample_count,
             method_label="ordinary_taylor",
+            accuracy_target=accuracy_target,
+            sample_locals=[local for _, local in segment_dense],
+            dense_output=dense_values,
             extra_report=(
                 {"system_specialization": specialization_report}
                 if specialization_report is not None
@@ -1022,26 +1138,14 @@ def transport_path(
                     "solution_coefficients": solution_coefficients,
                 }
             )
-        segment_dense = [
-            (dense_index, local)
-            for dense_index, (segment_index, local) in enumerate(dense_assignments)
-            if segment_index == index - 1 and local is not None
-        ]
-        dense_values, dense_algorithm = evaluate_vector_series_many(
-            solution_coefficients,
-            [local for _dense_index, local in segment_dense],
-        )
-        segment_report["dense_evaluation"] = {
-            "algorithm": dense_algorithm,
-            "point_count": len(segment_dense),
-        }
+        dense_algorithm = segment_report["dense_evaluation"]["algorithm"]
         for (dense_index, _local), dense_value in zip(segment_dense, dense_values):
             if writer is not None:
                 writer.write(
                     _sample_request(dense_points[dense_index]),
                     {
                         "resultType": "ordinary_vector",
-                        "result": vector_record(dense_value, writer.digits),
+                        "result": vector_record(acb_midpoint_matrix(dense_value), writer.digits),
                     },
                 )
             sample_results.append(
@@ -1049,7 +1153,7 @@ def transport_path(
                     "coordinate": dense_points[dense_index].str(retained_serialization_digits()),
                     "segment_index": index,
                     "evaluation_algorithm": dense_algorithm,
-                    "value": acb_mat(dense_value),
+                    **_sample_value(dense_value),
                 }
             )
     _write_singular_target_request(writer, save_requests, path, vector, order)
@@ -1219,6 +1323,7 @@ def _transport_frobenius_boundary_batch(
             radius_fraction=radius_fraction,
             sample_count=None,
             method_label="ordinary_taylor_batch",
+            accuracy_target=target_relative_error,
             extra_report={
                 "column_count": len(boundaries),
                 "letter_fast_path": fast_system is not None,
@@ -1267,14 +1372,22 @@ def _embedded_prefix_snapshots(
                 "embedded prefix extraction cannot certify a singular bridge"
             )
         coefficients = patch["solution_coefficients"][: primary_order + 1]
-        prefix_value = acb_midpoint_matrix(
-            evaluate_vector_series(coefficients, patch["delta"])
-        )
+        raw = evaluate_vector_series(coefficients, patch["delta"])
+        patch["prefix_relative_radius"] = _local_radius(raw).str(retained_serialization_digits())
+        prefix_value = acb_midpoint_matrix(raw)
         primary_snapshots.append(acb_mat(prefix_value))
         truncations.append(
             relative_difference_inf(prefix_value, snapshots[node_index])
         )
     return primary_snapshots, truncations
+
+
+def _embedded_segments(reports, patches):
+    return [
+        {**report, "method": f"{report['method']}_embedded_prefix",
+         "local_relative_radius": patch["prefix_relative_radius"]}
+        for report, patch in zip(reports, patches, strict=True)
+    ]
 
 
 def _embedded_prefix_sample_results(
@@ -1292,12 +1405,12 @@ def _embedded_prefix_sample_results(
     if len(patches) != 1 or patches[0].get("method") == "singular_bridge":
         raise ValueError("embedded dense extraction requires one ordinary Taylor patch")
     coefficients = patches[0]["solution_coefficients"][: primary_order + 1]
-    values, algorithm = evaluate_vector_series_many(coefficients, local_points)
+    values, algorithm = _evaluate_series_balls(coefficients, local_points)
     return [
         {
             **record,
             "evaluation_algorithm": algorithm,
-            "value": acb_midpoint_matrix(value),
+            **_sample_value(value),
         }
         for record, value in zip(reference_results, values)
     ]
@@ -1383,12 +1496,7 @@ def transport_frobenius_boundaries_refined(
         primary_snapshots, truncations = _embedded_prefix_snapshots(
             chain[0], chain[4], primary_order
         )
-        primary_segments = [
-            {**report, "method": f"{report['method']}_embedded_prefix"}
-            if "method" in report
-            else report
-            for report in chain[1]
-        ]
+        primary_segments = _embedded_segments(chain[1], chain[4])
         differences = [
             relative_difference_inf(
                 _matrix_column(primary_snapshots[-1], column),
@@ -1581,12 +1689,7 @@ def transport_path_refined(
         primary_snapshots, truncations = _embedded_prefix_snapshots(
             snapshots, extra["patches"], primary_order
         )
-        primary_segments = [
-            {**report, "method": f"{report['method']}_embedded_prefix"}
-            if "method" in report
-            else report
-            for report in reports
-        ]
+        primary_segments = _embedded_segments(reports, extra["patches"])
         difference = relative_difference_inf(primary_snapshots[-1], snapshots[-1])
         result = {
             "certification_mode": "embedded",
@@ -1613,14 +1716,6 @@ def transport_path_refined(
                 [acb(point) - transport_nodes[0] for point in sample_points],
             )
         meets_target = None if accuracy_target is None else bool(difference < accuracy_target)
-        if meets_target is False:
-            warnings.warn(
-                "NDE embedded truncation accuracy warning; result retained: "
-                f"truncation difference {difference.str(20)} does not meet "
-                f"{accuracy_target.str(20)}",
-                UserWarning,
-                stacklevel=2,
-            )
         result.update(
             {
                 "relative_difference_inf": difference,
@@ -1659,13 +1754,6 @@ def transport_path_refined(
     )
     difference = relative_difference_inf(primary[0][-1], reference[0][-1])
     meets_target = None if accuracy_target is None else bool(difference < accuracy_target)
-    if meets_target is False:
-        warnings.warn(
-            "NDE refinement accuracy warning; result retained: relative difference "
-            f"{difference.str(20)} does not meet {accuracy_target.str(20)}",
-            UserWarning,
-            stacklevel=2,
-        )
     result = {
         "certification_mode": "certified",
         "certification_mode_requested": requested_certification_mode,
