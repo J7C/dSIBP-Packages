@@ -220,7 +220,7 @@ def _blocks(groups, factors, n):
                     polynomial[power][i, j] = acb(re[power], im[power])
             if not slots:
                 continue
-            source = acb_poly([q.to_acb() for q in num.coefficients()])
+            source = acb_poly(num.real) + acb_poly(num.imag) * acb(0, 1)
             for p, inv, table in slots:
                 m = len(inv)
                 if m == 1:

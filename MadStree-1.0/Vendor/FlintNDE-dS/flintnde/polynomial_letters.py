@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 from math import comb
+from operator import add, sub
 from flint import acb, acb_mat
 from .exact_gaussian import GaussianMatrix, gaussian_rational
 
@@ -34,18 +35,11 @@ def _row_projection(residue):
     return acb_mat(basis), tuple(lift)
 
 
-def _lift_rows(matrix, lift):
-    """每个输出只复制一个带符号的完整球；不用额外矩阵点积，避免半径再舍入。"""
-    rows = [[acb(0)] * matrix.ncols()] + matrix.table()
-    if min(lift) < 0:
-        rows.extend(reversed((-matrix).table()))
-    return acb_mat([rows[i] for i in lift])
-
-
 class LetterHistory:
     """逐阶保存至多 deg(p) 组 log 系数，辅助态不增加积分常数。"""
     def __init__(self, terms, dimension, columns, exact=False, lifts=()):
         self.lifts = lifts
+        self.dimension = dimension
         self.columns = columns
         self.terms = terms
         self.zero = (lambda: GaussianMatrix.zero(dimension, columns)) if exact else (lambda: acb_mat(dimension, columns))
@@ -71,17 +65,32 @@ class LetterHistory:
             history.append(current)
 
     def right(self):
+        if self.lifts:
+            return self._sparse_right()
         result = [self.zero() for _ in range(self.log_count)]
-        for index, ((p, _), history) in enumerate(zip(self.terms, self.history)):
-            lift = self.lifts[index] if self.lifts else None
+        for (p, _), history in zip(self.terms, self.history):
             for j in range(1, len(history)+1):
-                if self.lifts and p[j].is_zero():
+                for ell, value in enumerate(history[-j]):
+                    result[ell] += value * (j * p[j])
+        return result
+
+    def _sparse_right(self):
+        # 仅更新有贡献的行，保留逐字母、逐幂的加法次序。
+        n = self.dimension
+        zero = [acb(0)] * self.columns
+        result = [[zero] * n for _ in range(self.log_count)]
+        for (p, _), history, lift in zip(self.terms, self.history, self.lifts):
+            rows = lift or range(1, n + 1)
+            for j in range(1, len(history) + 1):
+                if p[j].is_zero():
                     continue
                 for ell, value in enumerate(history[-j]):
-                    # 按原字母、幂次顺序逐项回填，不改变重叠行的加法次序。
-                    term = value * (j * p[j])
-                    result[ell] += _lift_rows(term, lift) if lift else term
-        return result
+                    terms = (value * (j * p[j])).table()
+                    target = result[ell]
+                    for i, index in enumerate(rows):
+                        if index:
+                            target[i] = list(map(add if index > 0 else sub, target[i], terms[abs(index) - 1]))
+        return [acb_mat(rows) for rows in result]
 
 
 @dataclass(frozen=True)

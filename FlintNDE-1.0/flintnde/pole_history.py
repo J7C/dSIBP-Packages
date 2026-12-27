@@ -129,8 +129,13 @@ class PoleHistorySystem(AnalyticMatrixSystem):
             object.__setattr__(self, '_compiled', cached)
         return cached[1]
 
+    @cached_property
+    def max_numerator_degree(self):
+        return max((p.degree for _, terms, _ in self._groups for _, p in terms), default=0)
+
     def solution_taylor_coefficients(
-        self, center: acb, order: int, initial_vector: acb_mat
+        self, center: acb, order: int, initial_vector: acb_mat, *,
+        use_projection: bool = True, diagnostics: dict | None = None,
     ) -> list[acb_mat]:
         """给定普通中心及初值矩阵，返回 Y_0..Y_order；拒绝奇点及形状不符的初值。"""
 
@@ -142,12 +147,18 @@ class PoleHistorySystem(AnalyticMatrixSystem):
         if any((center - pole).contains(0) for pole in self.singularities):
             raise ValueError(f"{self.name}: Taylor center overlaps a pole")
 
-        plan = self._plan()
+        plan = self._plan() if use_projection else None
         if plan is not None:
             with ctx.extraprec(64):
                 result = projection.projected_coefficients(plan, center, order, initial_vector)
             if result is not None:
+                if diagnostics is not None:
+                    diagnostics["recurrence"] = "projected"
                 return result
+            if diagnostics is not None:
+                diagnostics["projection_fallback"] = "projection unavailable at this center"
+        if diagnostics is not None:
+            diagnostics["recurrence"] = "original_denominators"
 
         # 每行的不同分母分别维护状态，避免对互素分母通分造成次数和稠密度膨胀。
         groups = []

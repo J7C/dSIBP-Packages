@@ -12,7 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
-from flint import acb, acb_mat, acb_poly, arb
+from flint import acb, acb_mat, acb_poly
 
 from .core import precision_scaled_tolerance, retained_serialization_digits
 from .exact_gaussian import (

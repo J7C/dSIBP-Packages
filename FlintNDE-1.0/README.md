@@ -6,7 +6,11 @@ For `PartialFractionSystem`, use `patch = system.taylor_patch(center, y0)` and `
 
 有理矩阵的路径文件保存约分后的方程、变量和坐标变换的摘要。改变方程后须重新规划。旧文件若缺少摘要也须重新生成。
 
-双阶计算逐点比较用户要求的值，并在每一步取中点前检查局部相对半径。Python 的 `relative_difference_inf` 描述终点，`max_output_difference` 和 `worst_output` 给出所有输出中最大的差异及其位置，`max_local_relative_radius` 记录局部算术误差指标。`target_relative_error_met` 汇总这些数值检查。某些高阶项可能同时被两次截断遗漏，重要结果可再提高阶数或缩短步长复核。
+Python 在路径节点和段内采样点比较两个阶数的结果。`relative_difference_inf` 是终点差，`max_output_difference` 和 `worst_output` 给出最大差异和位置。普通段在取中点前检查两组结果的局部相对半径。最大值和位置见 `max_local_relative_radius` 和 `worst_radius_output`。
+
+指定精度目标后，若递推的末项为零或矩阵中有尚未计入的高次项，程序会再算若干阶，并在段终点和全部采样点比较。`extra_order_difference` 与 `worst_extra_order_output` 给出参考阶与加阶结果的最大差异和位置。例如，$y'=19x^{18}y$、$y(0)=1$ 的第 39 到 55 阶系数都为零，加阶后可以检出第 57 阶的贡献。`target_relative_error_met` 汇总这些数值检查。对敏感问题，可提高阶数或缩短步长复核。
+
+低秩投影的局部相对半径或加阶差异未达到目标时，程序从同一段初值出发，用原分母递推重算该段。段报告中的 `recurrence` 给出最终算法，`projection_fallback` 记录回退原因。
 
 Laurent 拟合在独立点上检验函数值，再去掉最后一个拟合点重新计算各目标系数。`coefficient_changes` 逐项记录两次拟合的差异。精度检查同时要求验证残差和按 $\max(1,|c|)$ 归一的系数变化达到目标。候选点不足时应检查 `precision_target_met`。
 
@@ -156,10 +160,8 @@ bridge 使用参数列表 `RunProcess` 和显式 `ProcessDirectory`，stdout/std
   正规化参数的幂级数解。
 - `fit_sampled_series`：对调用方已经计算的标量或列矢量样本作 Laurent/Taylor 方阵重构；
   源采样标签可与实际代入的正规化数值点分开指定。
-- `flintnde.regular_point_de`：固定 regulator 后的 pole/residue 系统、Watson 边界、
-  普通点输运、认证的 k=0 局部解与 `finite_part_matrix` 有限部读取。
-- `flintnde.epsilon_jet_de`：解析 epsilon jet 的普通点输运、联合 epsilon/k 局部解与
-  `finite_part_vectors` 有限部系数，不使用浮点 epsilon 采样拟合。
+- `flintnde.regular_point_de`：exact InputForm 到 Acb 的转换、带半径的序列化记录、
+  pole/residue 系统与普通点 Taylor 输运的低层接口。
 
 普通点默认通过 Cauchy 圆周采样和离散 Fourier 投影恢复矩阵 Taylor 系数。该接口
 只要求采样圆内解析，不要求矩阵预先拆成常数项与单极点 residue。
@@ -458,22 +460,18 @@ w_plus_limit = fit_plus.coefficient(0)[0, 0]
 分离。该接口不重算 NDE，也不改变 FLINT 全局精度；全部生产正规化点一次进入方阵
 Vandermonde 求解，不使用最小二乘或伪逆，验证点只用于残差和 fail-closed 门禁。
 
-## 包内 regular-point 与 epsilon-jet DE
+## 包内 regular-point DE 低层接口
 
-固定 regulator 的矩阵系统从 `flintnde.regular_point_de` 导入。它接收已经完成
-convention 数值代入的 pole/residue payload，提供 Watson 边界、普通点 Taylor 输运、
-由 exact manifest 认证的 `k=0` 局部基及其 `finite_part_matrix` 有限部读取。解析
-regulator jet 使用同一模块的中性 `regulator` 接口。
+`flintnde.regular_point_de` 提供 exact InputForm 到 Acb 的转换、带半径的序列化记录、
+`FlintPoleResidueSystem.from_payload` 读取 pole/residue 系统、
+`build_positive_real_path_through_targets` 生成正实轴目标点路径，以及 `transport_path`
+与 `transport_path_refined` 的逐段 Taylor 输运。这些接口由包内路径规划与检查脚本使用；
+常规调用走 `flintnde` 顶层的 `transport_path` 等入口。
 
 ```python
 import flintnde.regular_point_de as regular_de
-import flintnde.epsilon_jet_de as epsilon_de
 ```
 
-`flintnde.epsilon_jet_de` 在此基础上处理截断的 epsilon 系数矢量。epsilon 只作为解析
-jet 逐阶进入矩阵、边界和局部递推；普通点输运及联合 epsilon/k Frobenius 解都不需要
-多个浮点 epsilon 样本。两模块均属于 FlintNDE 包，调用方只把包根加入导入路径并核对
-实际模块文件位于该包根之下。
 ## exact Q(i) 输入、奇点清单与统一路径
 
 自动奇点发现不从数值黑箱回归分母。矩阵元应写成 exact rational coefficient records；系数
@@ -613,8 +611,8 @@ snapshots, segment_reports, elapsed = transport_path(
 )
 ```
 
-`transport_path_refined(..., target_relative_error="1e-15")` 还会把主链/参考链末点相对差与
-该阈值比较，返回 `target_relative_error_met`。未达到时只警告并保留结果；外层幂级数重构仍按
+`transport_path_refined(..., target_relative_error="1e-15")` 汇总各点的双阶差、局部半径和适用的加阶检查，
+返回 `target_relative_error_met`。未达到时只警告并保留结果；外层幂级数重构仍按
 自身的样本精度门禁拒绝不合格样本。
 
 `primary_order` 是生产阶数：用户可见末点、dense samples、保存点及正规化拟合输入均来自

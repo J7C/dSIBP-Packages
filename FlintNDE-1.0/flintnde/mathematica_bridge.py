@@ -19,7 +19,7 @@ import warnings
 from pathlib import Path
 from typing import Any
 
-from flint import acb, acb_mat, arb
+from flint import acb, acb_mat
 
 from .core import configure_working_precision, exact_rational, require_exact_keys
 from .singularity_jump import (

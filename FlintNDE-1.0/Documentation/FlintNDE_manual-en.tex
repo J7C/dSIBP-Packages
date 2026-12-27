@@ -522,10 +522,28 @@ Replan when the equation changes or when an older file lacks a digest.
 In Python, \texttt{relative\_difference\_inf} compares the two orders at the endpoint.
 The largest discrepancy over all requested outputs and its location appear in
 \texttt{max\_output\_difference} and \texttt{worst\_output}.
-The solver also checks each local relative radius before taking the midpoint.
-It records the maximum in \texttt{max\_local\_relative\_radius}.
-The accuracy flag combines these checks. Both orders may miss the same term.
-For sensitive problems, repeat with higher orders or shorter steps.
+On ordinary steps the solver measures the local relative radius before taking
+midpoints at both orders. It includes the endpoint and all requested samples.
+The largest radius and its location appear in \texttt{max\_local\_relative\_radius}
+and \texttt{worst\_radius\_output}.
+
+With an accuracy target, the solver extends the recurrence by up to 512 orders
+if the last coefficient vanishes or a high power has yet to enter the recurrence.
+The check fails if a required power lies beyond this limit. The solver can skip
+the check for a polynomial solution that has already terminated.
+For example, the solution of $y'=19x^{18}y$ with $y(0)=1$ is $\exp(x^{19})$.
+The expansions through orders 38 and 55 coincide. The next term enters at order 57.
+The solver compares the reference and extended series at the step endpoint
+and all requested samples. It records the maximum difference and its location in
+\texttt{extra\_order\_difference} and \texttt{worst\_extra\_order\_output}.
+The accuracy flag combines these checks. For sensitive problems, repeat with
+higher orders or shorter steps.
+
+If a projected recurrence fails the local radius or extended series check, the
+solver repeats the step from its initial data using the original denominators.
+Without an explicit target it uses a local relative radius threshold of $10^{-12}$
+for this decision. The step report gives the final method in \texttt{recurrence}
+and the reason for a retry in \texttt{projection\_fallback}.
 
 For Laurent fits, the solver checks the function at independent points and repeats the
 interpolation without the last fitting point. It records the change in each requested

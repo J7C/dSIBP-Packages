@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 from math import comb
-from flint import acb, acb_mat
+from flint import acb_mat
 from .exact_gaussian import GaussianMatrix
 
 
