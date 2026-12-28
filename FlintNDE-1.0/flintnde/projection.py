@@ -19,6 +19,7 @@ class _Projection(NamedTuple):
     keys: tuple[tuple[acb | None, int], ...]
     raw: acb_mat
     magnitudes: arb_mat
+    cost_ratio: float | None
 
 
 # 已知整除时用实多项式除法；余项非零时不能把共轭因子当成原因子。
@@ -235,6 +236,7 @@ def _blocks(groups, factors, n):
 
 
 # 避免近碰撞和远极点多项式相消；计划只对应当前精度，不含任何中心相关状态。
+# 低秩与原链的乘法次数比只作诊断，是否使用投影由调用方的 use_projection 决定。
 def compile_projection(groups, factors, n):
     channels = []
     original_blocks = []
@@ -268,15 +270,14 @@ def compile_projection(groups, factors, n):
         sum(num.degree + 1 for _, num in terms) + sum(f.degree * m for f, m in factors[key][1])
         for _, terms, key in groups
     )
-    if n * (right.nrows() + left.ncols()) >= original:
-        return None
+    cost_ratio = n * (right.nrows() + left.ncols()) / original if original else None
     spans = [(p, 0 if b is None else b.nrows(), tuple(k for k, _ in out)) for p, b, out in channels]
     # 误差传播只需要外包；保留未分解的原矩阵，先消去不同极点间的相消再取模。
     with ctx.workprec(_BOUND_BITS):
         raw = acb_mat([m.entries() for _, _, m in original_blocks]) * acb(1)
         magnitudes = arb_mat(raw.nrows(), raw.ncols(), [z.abs_upper() for z in raw.entries()])
     keys = tuple((pole, power) for pole, power, _ in original_blocks)
-    return _Projection(left, right, spans, keys, raw, magnitudes)
+    return _Projection(left, right, spans, keys, raw, magnitudes, cost_ratio)
 
 
 # |A_j| <= C binom(j-2+m-1,m-1) rho^(j-2) (j>=2)，前两阶直接合并取模。

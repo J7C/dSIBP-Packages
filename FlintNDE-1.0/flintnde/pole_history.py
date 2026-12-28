@@ -154,6 +154,7 @@ class PoleHistorySystem(AnalyticMatrixSystem):
             if result is not None:
                 if diagnostics is not None:
                     diagnostics["recurrence"] = "projected"
+                    diagnostics["projection_cost_ratio"] = plan.cost_ratio
                 return result
             if diagnostics is not None:
                 diagnostics["projection_fallback"] = "projection unavailable at this center"

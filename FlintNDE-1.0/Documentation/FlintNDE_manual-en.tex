@@ -545,6 +545,17 @@ Without an explicit target it uses a local relative radius threshold of $10^{-12
 for this decision. The step report gives the final method in \texttt{recurrence}
 and the reason for a retry in \texttt{projection\_fallback}.
 
+The low-rank projection is on by default. \texttt{transport\_path}, \texttt{transport\_path\_refined},
+\texttt{transport\_planned\_path}, \texttt{transport\_planned\_path\_refined} and
+\texttt{transport\_frobenius\_boundaries\_refined} accept the keyword \texttt{use\_projection}
+(default \texttt{True}); the Wolfram side exposes it as the \texttt{"UseProjection"} option of
+\texttt{FlintNDEExecutePath} and \texttt{FlintNDEEvaluateEpBatch}. When switched off, ordinary
+segments of rational systems use the original denominator recurrence directly and the step
+report reads \texttt{recurrence} = \texttt{original\_denominators}. The multiplication-count ratio
+estimated at compile time is diagnostic only (\texttt{projection\_cost\_ratio}) and no longer
+rejects a usable projection; the near-collision, far-pole and decomposition safety checks and
+the radius-driven retry are unchanged.
+
 For Laurent fits, the solver checks the function at independent points and repeats the
 interpolation without the last fitting point. It records the change in each requested
 coefficient under \texttt{coefficient\_changes}. Both the validation residual and

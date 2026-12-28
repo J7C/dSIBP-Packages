@@ -490,6 +490,14 @@ def _restore_execution_path(
         )
     raise ValueError(f"unsupported execution-plan path kind: {path_kind}")
 
+def _use_projection(request: dict[str, Any]) -> bool:
+    """执行请求的投影开关必须是 JSON 布尔值；缺省 True 由 Wolfram 侧填入。"""
+    value = request["useProjection"]
+    if not isinstance(value, bool):
+        raise ValueError("useProjection must be True or False")
+    return value
+
+
 def _run_execute_request(request: dict[str, Any]) -> dict[str, Any]:
     """直接消费 plan 动作的完整成功结果；本函数不调用路径规划器。"""
 
@@ -545,6 +553,7 @@ def _run_execute_request(request: dict[str, Any]) -> dict[str, Any]:
     initial_vector = _column_vector(request["initialVector"], "initialVector")
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always", UserWarning)
+        projection_option = {"use_projection": _use_projection(request)}
         if plan_record["pathKind"] == "plannedPath":
             result = transport_planned_path_refined(
                 execution_system,
@@ -555,6 +564,7 @@ def _run_execute_request(request: dict[str, Any]) -> dict[str, Any]:
                 radius_fraction=float(request["radiusFraction"]),
                 target_relative_error=request["targetRelativeError"],
                 certification_mode=request["certificationMode"],
+                **projection_option,
             )
         else:
             result = transport_path_refined(
@@ -566,6 +576,7 @@ def _run_execute_request(request: dict[str, Any]) -> dict[str, Any]:
                 radius_fraction=float(request["radiusFraction"]),
                 target_relative_error=request["targetRelativeError"],
                 certification_mode=request["certificationMode"],
+                **projection_option,
             )
     output = {
         "schema": RESULT_SCHEMA,
@@ -660,6 +671,7 @@ def _run_evaluate_request(request: dict[str, Any]) -> dict[str, Any]:
         "targetRelativeError": request["targetRelativeError"],
         "certificationMode": request["certificationMode"],
         "radiusFraction": request["radiusFraction"],
+        "useProjection": request["useProjection"],
         "messageLanguage": request["messageLanguage"],
     }
     executed = _run_execute_request(execute_request)
@@ -726,6 +738,7 @@ def run_request(request: dict[str, Any]) -> dict[str, Any]:
                 "targetRelativeError",
                 "certificationMode",
                 "radiusFraction",
+                "useProjection",
                 "messageLanguage",
             },
             "execute request",
@@ -750,6 +763,7 @@ def run_request(request: dict[str, Any]) -> dict[str, Any]:
                 "referenceOrder",
                 "targetRelativeError",
                 "certificationMode",
+                "useProjection",
                 "messageLanguage",
                 "singularityMode",
                 "radiusFraction",

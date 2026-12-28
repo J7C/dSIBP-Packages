@@ -1494,8 +1494,11 @@ def transport_planned_path(
     target_relative_error: Any | None = None,
     collect_patches: bool = False,
     _first_step: dict | None = None,
+    use_projection: bool = True,
 ) -> tuple[list[acb_mat], list[dict[str, Any]], float, dict[str, Any]]:
     """执行规划路径：奇点折跃段走局部基，普通段走递推，步内求值点做 Horner 代入。
+
+    ``use_projection``（缺省 ``True``）让有理系统的普通段走低秩投影；``False`` 时用原分母递推。
 
     第四个返回值汇总 ``sample_results``、``patches``（可选）。奇点折跃基按极点缓存，
     同一极点只构造一次；每个奇点折跃段在入射和出射匹配点各做一次相对残差诊断并
@@ -1504,6 +1507,8 @@ def transport_planned_path(
 
     if not isinstance(initial_vector, acb_mat):
         raise TypeError("a planned path requires an acb_mat initial column vector")
+    if not isinstance(use_projection, bool):
+        raise TypeError("use_projection must be a bool")
     accuracy_target = _accuracy_target(target_relative_error)
     nodes = plan.nodes
     if len(nodes) < 2:
@@ -1703,6 +1708,7 @@ def transport_planned_path(
             sample_count=sample_count,
             method_label="ordinary_taylor",
             accuracy_target=accuracy_target,
+            use_projection=use_projection,
             sample_locals=[assignment["local"] for assignment in segment_assignments],
             dense_output=dense_values,
             first_step=_first_step if index == 1 else None,
@@ -1758,6 +1764,7 @@ def transport_planned_path_refined(
     radius_fraction: float = 0.60,
     target_relative_error: Any | None = None,
     certification_mode: str = "certified",
+    use_projection: bool = True,
 ) -> dict[str, Any]:
     """对规划路径做双链或单段嵌入式截断认证。
 
@@ -1811,6 +1818,7 @@ def transport_planned_path_refined(
             radius_fraction=radius_fraction,
             target_relative_error=accuracy_target,
             collect_patches=True,
+            use_projection=use_projection,
         )
         primary_snapshots, truncations = _embedded_prefix_snapshots(
             snapshots, extra["patches"], primary_order
@@ -1858,6 +1866,7 @@ def transport_planned_path_refined(
             radius_fraction=radius_fraction,
             target_relative_error=accuracy_target,
             _first_step=first_step,
+            use_projection=use_projection,
         )
         reference = transport_planned_path(
             system,
@@ -1868,6 +1877,7 @@ def transport_planned_path_refined(
             radius_fraction=radius_fraction,
             target_relative_error=accuracy_target,
             _first_step=first_step,
+            use_projection=use_projection,
         )
         difference = relative_difference_inf(primary[0][-1], reference[0][-1])
         primary_singular = primary[3]["singular_target_results"]

@@ -12,6 +12,8 @@ Python 在路径节点和段内采样点比较两个阶数的结果。`relative_
 
 低秩投影的局部相对半径或加阶差异未达到目标时，程序从同一段初值出发，用原分母递推重算该段。段报告中的 `recurrence` 给出最终算法，`projection_fallback` 记录回退原因。
 
+低秩投影缺省开启。`transport_path`、`transport_path_refined`、`transport_planned_path`、`transport_planned_path_refined` 与 `transport_frobenius_boundaries_refined` 接受关键字参数 `use_projection`（缺省 `True`）；Wolfram 侧为 `FlintNDEExecutePath` 与 `FlintNDEEvaluateEpBatch` 的选项 `"UseProjection" -> True`。显式关闭后有理系统的普通段直接用原分母递推，报告 `recurrence` 为 `original_denominators`。编译时估计的低秩与原链乘法次数比只作诊断写入 `projection_cost_ratio`，不再据此拒绝可用投影；极点近碰撞、远极点、分解失败等安全检查与失精回退不变。
+
 Laurent 拟合在独立点上检验函数值，再去掉最后一个拟合点重新计算各目标系数。`coefficient_changes` 逐项记录两次拟合的差异。精度检查同时要求验证残差和按 $\max(1,|c|)$ 归一的系数变化达到目标。候选点不足时应检查 `precision_target_met`。
 
 ## 普通点与局部复用

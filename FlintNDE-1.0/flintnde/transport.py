@@ -800,8 +800,12 @@ def _transport_ordinary_segment(
     sample_locals: Sequence[acb] = (),
     dense_output: list[acb_mat] | None = None,
     extra_report: dict[str, Any] | None = None,
+    use_projection: bool = True,
 ) -> tuple[acb_mat, dict[str, Any], list[acb_mat]]:
     """执行一个普通点 Taylor 段并返回推进后的矢量、段报告与解系数。
+
+    ``use_projection`` 控制有理系统是否走低秩投影；关闭时直接用原分母递推。
+    同一初值的首段系数按该开关缓存，投影失精回退后的系数对另一条链同样有效。
 
     单列 ``transport_path`` 与多列 ``_transport_frobenius_boundary_batch`` 共用；
     保存点写入、snapshot 收集和逐列报告由调用方负责。返回的解系数供段内 dense
@@ -809,6 +813,8 @@ def _transport_ordinary_segment(
     状态递推直接得到解系数，不做 Cauchy 采样。
     """
 
+    if not isinstance(use_projection, bool):
+        raise TypeError("use_projection must be a bool")
     unbounded_polynomial = (
         isinstance(analytic_system, (PartialFractionSystem, PolynomialLetterSystem)) and not analytic_system.poles
     )
@@ -836,11 +842,18 @@ def _transport_ordinary_segment(
         reported_sample_count = None
         # Only the first segment with identical initial data may reuse coefficients.
         cache = first_step if first_step is not None else {"order": order}
-        if "coefficients" not in cache:
-            options = {"diagnostics": diagnostics} if isinstance(analytic_system, PoleHistorySystem) else {}
+        reusable = "coefficients" in cache and (
+            cache.get("use_projection") == use_projection or cache.get("projection_fallback")
+        )
+        if not reusable:
+            options = {}
+            if isinstance(analytic_system, PoleHistorySystem):
+                options = {"diagnostics": diagnostics, "use_projection": use_projection}
+            cache.pop("projection_fallback", None)
             cache["coefficients"] = analytic_system.solution_taylor_coefficients(
                 start, cache["order"], vector_or_vectors, **options
             )
+            cache["use_projection"] = use_projection
         solution_coefficients = cache["coefficients"][:order + 1]
     else:
         matrix_coefficients = analytic_system.taylor_matrix_coefficients(
@@ -875,6 +888,8 @@ def _transport_ordinary_segment(
         cache["coefficients"] = analytic_system.solution_taylor_coefficients(
             start, cache["order"], vector_or_vectors, use_projection=False, diagnostics=diagnostics
         )
+        cache["use_projection"] = False
+        cache["projection_fallback"] = True
         solution_coefficients = cache["coefficients"][:order + 1]
 
     if dense_output is not None:
@@ -921,8 +936,12 @@ def transport_path(
     write_save_points: bool = True,
     sample_points: list[Any] | None = None,
     collect_patches: bool = False,
+    use_projection: bool = True,
 ) -> tuple[list[acb_mat], list[dict[str, Any]], float, list[dict[str, Any]] | None]:
     """沿普通路径或含统一奇点 bridge 的 adaptive path 输运列向量。
+
+    ``use_projection``（缺省 ``True``）让有理系统的普通段走低秩投影；显式传
+    ``False`` 时跳过投影，直接用原分母递推。分解不可用或局部半径失精时仍按原规则回退。
 
     普通 ``list[acb]`` 保持原接口。由 ``build_adaptive_path`` 返回的列表子类可和
     ``RationalMatrixSystem`` 直接配合；主函数在开始计算前读取全部 transition，确认
@@ -942,6 +961,8 @@ def transport_path(
         raise ValueError("transport path needs at least two points")
     if not 0 < radius_fraction < 1:
         raise ValueError("radius_fraction must lie between zero and one")
+    if not isinstance(use_projection, bool):
+        raise TypeError("use_projection must be a bool")
     accuracy_target = _accuracy_target(target_relative_error)
     if save_digits is None:
         save_digits = retained_serialization_digits()
@@ -1116,6 +1137,7 @@ def transport_path(
             sample_count=sample_count,
             method_label="ordinary_taylor",
             accuracy_target=accuracy_target,
+            use_projection=use_projection,
             sample_locals=[local for _, local in segment_dense],
             dense_output=dense_values,
             extra_report=(
@@ -1254,6 +1276,7 @@ def _transport_frobenius_boundary_batch(
     numerical_precision_digits: int | None = None,
     fast_system: PartialFractionSystem | PolynomialLetterSystem | None = None,
     fast_letters: Sequence[dict[str, Any]] | None = None,
+    use_projection: bool = True,
 ) -> tuple[
     list[acb_mat], list[dict[str, Any]], list[dict[str, Any]], float,
     list[dict[str, Any]] | None,
@@ -1324,6 +1347,7 @@ def _transport_frobenius_boundary_batch(
             sample_count=None,
             method_label="ordinary_taylor_batch",
             accuracy_target=target_relative_error,
+            use_projection=use_projection,
             extra_report={
                 "column_count": len(boundaries),
                 "letter_fast_path": fast_system is not None,
@@ -1429,6 +1453,7 @@ def transport_frobenius_boundaries_refined(
     numerical_roots: Sequence[Any] | None = None,
     numerical_precision_digits: int | None = None,
     fast_letters: Sequence[dict[str, Any]] | None = None,
+    use_projection: bool = True,
 ) -> dict[str, Any]:
     """对同一系统的多个 Frobenius 初值共享构造，并逐列报告 refinement。
 
@@ -1492,6 +1517,7 @@ def transport_frobenius_boundaries_refined(
             numerical_precision_digits=numerical_precision_digits,
             fast_system=fast_system,
             fast_letters=fast_letters,
+            use_projection=use_projection,
         )
         primary_snapshots, truncations = _embedded_prefix_snapshots(
             chain[0], chain[4], primary_order
@@ -1531,6 +1557,7 @@ def transport_frobenius_boundaries_refined(
             numerical_precision_digits=numerical_precision_digits,
             fast_system=fast_system,
             fast_letters=fast_letters,
+            use_projection=use_projection,
         )
         reference = _transport_frobenius_boundary_batch(
             system,
@@ -1543,6 +1570,7 @@ def transport_frobenius_boundaries_refined(
             numerical_precision_digits=numerical_precision_digits,
             fast_system=fast_system,
             fast_letters=fast_letters,
+            use_projection=use_projection,
         )
         differences = [
             relative_difference_inf(
@@ -1609,6 +1637,7 @@ def transport_path_refined(
     save_digits: int | None = None,
     certification_mode: str = "certified",
     sample_points: list[Any] | None = None,
+    use_projection: bool = True,
 ) -> dict[str, Any]:
     """计算两阶结果，比较路径节点及全部段内采样点。
 
@@ -1685,6 +1714,7 @@ def transport_path_refined(
             save_digits=save_digits,
             sample_points=sample_points,
             collect_patches=True,
+            use_projection=use_projection,
         )
         primary_snapshots, truncations = _embedded_prefix_snapshots(
             snapshots, extra["patches"], primary_order
@@ -1740,6 +1770,7 @@ def transport_path_refined(
         save_summary_filename=save_summary_filename,
         save_digits=save_digits,
         sample_points=sample_points,
+        use_projection=use_projection,
     )
     reference = transport_path(
         system,
@@ -1751,6 +1782,7 @@ def transport_path_refined(
         target_relative_error=accuracy_target,
         write_save_points=False,
         sample_points=sample_points,
+        use_projection=use_projection,
     )
     difference = relative_difference_inf(primary[0][-1], reference[0][-1])
     meets_target = None if accuracy_target is None else bool(difference < accuracy_target)

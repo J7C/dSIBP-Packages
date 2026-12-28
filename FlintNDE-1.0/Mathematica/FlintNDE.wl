@@ -629,6 +629,7 @@ Options[FlintNDEExecutePath] = {
   "TargetRelativeError" -> "1e-30",
   "CertificationMode" -> "embedded",
   "RadiusFraction" -> 0.60,
+  "UseProjection" -> True,
   MessageLanguage -> "EN"
 };
 
@@ -799,6 +800,7 @@ The plan does not record its planning precision, so it cannot be compared with t
     "targetRelativeError" -> ToString[OptionValue["TargetRelativeError"]],
     "certificationMode" -> OptionValue["CertificationMode"],
     "radiusFraction" -> OptionValue["RadiusFraction"],
+    "useProjection" -> OptionValue["UseProjection"],
     "messageLanguage" -> language
   |>;
   result = flintNDEInvoke[
@@ -843,7 +845,8 @@ Options[FlintNDEEvaluateEpBatch] = {
   "MaxStepOverRadius" -> 0.45,
   "SingularityJumpThreshold" -> 0.5,
   "MatchFraction" -> 0.6,
-  "MaxSingularityJumps" -> 16
+  "MaxSingularityJumps" -> 16,
+  "UseProjection" -> True
 };
 
 
@@ -889,7 +892,8 @@ The start, a user point or the initial vector of an ep job contains non-numeric 
     "maxStepOverRadius" -> options["MaxStepOverRadius"],
     "singularityJumpThreshold" -> options["SingularityJumpThreshold"],
     "matchFraction" -> options["MatchFraction"],
-    "maxSingularityJumps" -> options["MaxSingularityJumps"]
+    "maxSingularityJumps" -> options["MaxSingularityJumps"],
+    "useProjection" -> options["UseProjection"]
   |>
 ];
 
